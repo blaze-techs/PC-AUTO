@@ -184,7 +184,10 @@ $('pairform').onsubmit = async (e) => {
     body: JSON.stringify({code: $('code').value, client: 'browser'})});
   if (!res.ok) { $('pairerr').textContent = (await res.json()).detail || 'pairing failed'; return; }
   const data = await res.json();
-  token = data.token; localStorage.setItem('pcauto_token', token); connect();
+  token = data.token; localStorage.setItem('pcauto_token', token);
+  log(data.admin ? `paired: admin access to ${(data.caps||[]).length} features`
+                 : 'paired: limited access', 'info');
+  connect();
 };
 $('promptform').onsubmit = (e) => {
   e.preventDefault();

@@ -53,6 +53,15 @@ opens the password prompt first).
 `files/crash.log` inside the app sandbox. **Tools → Crash log** shows it, with
 **Send** (share sheet) and **Clear**.
 
+## Testing without a device
+
+```bash
+JAVA_HOME=$HOME/toolchain/jdk17 ./scripts/test_android.sh
+```
+
+Compiles the app's real `Api`/`WsClient`/`AutoLink` and runs the pairing
+decisions plus a full protocol round trip against a live dry-run server.
+
 ## Building
 
 ```bash

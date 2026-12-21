@@ -35,9 +35,9 @@ replicas of the two small Windows helpers the original concept relies on:
 
 ---
 
-**Download 1.2.1:** [Windows bundle](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.2.1/PC-Auto-1.2.1-win-x64.zip) ·
-[Android APK](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.2.1/PC-Auto-1.2.1-android.apk) ·
-[release notes](https://github.com/blaze-techs/PC-AUTO/releases/tag/v1.2.1)
+**Download 1.2.2:** [Windows bundle](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.2.2/PC-Auto-1.2.2-win-x64.zip) ·
+[Android APK](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.2.2/PC-Auto-1.2.2-android.apk) ·
+[release notes](https://github.com/blaze-techs/PC-AUTO/releases/tag/v1.2.2)
 
 ## What you get
 
@@ -66,6 +66,10 @@ Need the full desktop, not a preview? Press **Full remote** and PC Auto starts
 AnyDesk, sets an unattended password and shows you the ID to connect to.
 
 ### The AI, and how to link it
+
+New in 1.2.2: the pairing decision itself is unit-tested (`AutoLink`), the
+client test runs in CI (`scripts/test_android.sh`), and the leftover "link this
+phone" wording is gone.
 
 New in 1.2.1: the code `PCAuto.exe` prints is an **admin** credential. Type the
 IP and the code in the app and it links itself — every feature (screen, input,
@@ -132,8 +136,9 @@ PCAuto> ai link hunter2 30   # ... that expires in 30 minutes
 ```
 
 That prints a 6-character code, a `pcauto://ai?host=…&code=…` deep link and an
-ASCII QR. On the phone: **AI tab → Link**, type the code (and password). Or scan
-the QR with the phone camera — it opens the app already linked. For a browser,
+ASCII QR. On another phone: **AI tab → Share → Redeem**, type the code (and
+password). Or scan the QR with that phone's camera — it opens the app already
+linked. A phone paired with the PC's own code never needs this. For a browser,
 open the printed `http://<pc>:8765/ai/link?code=…` URL: it asks for the password
 and then shows the token.
 

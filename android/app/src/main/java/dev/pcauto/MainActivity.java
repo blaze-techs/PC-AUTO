@@ -554,12 +554,9 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------ connect
     /** Entering the IP and the code from PCAuto.exe is the whole pairing step. */
     private void scheduleAutoLink() {
-        if (ws.isOpen() || autoLinking || linking || !token.isEmpty()) {
-            return;
-        }
         final String address = hostInput.getText().toString().trim();
         final String code = codeInput.getText().toString().trim();
-        if (address.isEmpty() || code.length() < 6) {
+        if (!AutoLink.shouldPair(address, code, token, ws.isOpen(), autoLinking || linking)) {
             return;
         }
         autoLinking = true;
@@ -706,8 +703,8 @@ public class MainActivity extends Activity {
                                             log("socket closed: " + reason, ERROR);
                                             // Rejected before it ever opened: the token was
                                             // revoked on the PC. Pair again with the saved code.
-                                            if (!openedOnce[0] && !relinked
-                                                    && !prefs.getString("code", "").isEmpty()) {
+                                            if (AutoLink.shouldRePair(openedOnce[0], relinked,
+                                                    prefs.getString("code", ""))) {
                                                 relinked = true;
                                                 token = "";
                                                 prefs.edit().remove("token").apply();
@@ -2114,14 +2111,15 @@ public class MainActivity extends Activity {
         TextView hint = new TextView(this);
         hint.setTextColor(MUTED);
         hint.setTextSize(11);
-        hint.setText("On the PC: ai link mypassword 30  ->  shows a code and a QR.\n"
-                + "Scanning that QR with the phone camera opens this app already linked.");
+        hint.setText("Optional: this phone is already admin through the pairing code.\n"
+                + "A share code lets another phone or a browser in: on the PC run\n"
+                + "ai link mypassword 30 -> code + QR, or Share in this tab.");
         box.addView(hint);
 
         new AlertDialog.Builder(this)
-                .setTitle("Link this phone to the PC's AI")
+                .setTitle("Add another phone or browser")
                 .setView(box)
-                .setPositiveButton("Link", new android.content.DialogInterface.OnClickListener() {
+                .setPositiveButton("Redeem", new android.content.DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(android.content.DialogInterface dialog, int which) {
                         redeemAi(codeField.getText().toString().trim(),

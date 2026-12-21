@@ -132,11 +132,22 @@ python -m pcauto.cli doctor            # environment report
 
 ## Testing the app without a device
 
-No `/dev/kvm`, so the APK cannot run in an emulator. Instead compile the real
-`Api.java` + `WsClient.java` against `org.json` (Maven `json-20240303.jar`) plus
-a stub `android/util/Base64.java`, and drive them against a live
-`python -m pcauto.cli serve --dry-run`. That catches protocol/JSON mismatches
-and reader-thread bugs (it is how the missing `onOpen` callback was found).
+No `/dev/kvm`, so the APK cannot run in an emulator. `scripts/test_android.sh`
+compiles the real `Api.java` + `WsClient.java` + `AutoLink.java` against
+`org.json` (downloaded to `build/tools/`) plus a stub `android/util/Base64.java`,
+then:
+
+* runs `tests/android/dev/pcauto/AutoLinkTest.java` — the pairing decisions
+  (6 digits + address, no token, not already open; re-pair after a revoked
+  token) as a plain JVM test, no Android types involved;
+* runs `tests/android/ClientHarness.java` against a live
+  `python -m pcauto.cli serve --dry-run` plus `tests/android/fake_ai.py` as an
+  OpenAI-compatible provider.
+
+That catches protocol/JSON mismatches and reader-thread bugs (it is how the
+missing `onOpen` callback was found). The `android-client` CI job runs it on
+every push. Keep `AutoLink` free of `android.*` imports or the JVM test stops
+compiling.
 
 ## Status / next steps
 

@@ -41,6 +41,22 @@ jobs:
           name: pcauto-windows
           path: dist/windows/*.exe
 
+  android-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r requirements.txt
+      - name: Test the app's client code against a live server
+        run: ./scripts/test_android.sh
+
   android-apk:
     runs-on: ubuntu-latest
     steps:
