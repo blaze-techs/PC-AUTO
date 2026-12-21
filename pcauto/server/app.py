@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import time
 import uuid
 from pathlib import Path
@@ -34,6 +35,7 @@ from pcauto.config import Config
 from pcauto.core.actions import Action, parse_actions
 from pcauto.core.asr import StreamingTranscriber, Transcriber
 from pcauto.core.capture import FrameStream, ScreenCapture, encode_jpeg
+from pcauto.core.gamepad import PadProfile
 from pcauto.core.script import load as load_script
 from pcauto.core.video import video_to_plan
 from pcauto.protocol import (C_ANNOTATE, C_AUDIO, C_CONTROL, C_PING, C_PROMPT, C_TAP, C_UPLOAD,
@@ -137,9 +139,13 @@ def create_app(runtime: Runtime) -> FastAPI:
 
     @app.get("/api/info")
     async def info() -> dict:
+        from pcauto.remote import anydesk
+
         data = hub.pair_info()
         data["version"] = __version__
         data["stats"] = hub.stats()
+        data["gamepad"] = {"backend": runtime.executor.pad.backend_name}
+        data["anydesk"] = {"installed": anydesk.find_anydesk() is not None}
         return data
 
     @app.post("/api/pair")
@@ -168,6 +174,69 @@ def create_app(runtime: Runtime) -> FastAPI:
     async def control(payload: dict, _token: str = Depends(require_token)) -> dict:
         action = str(payload.get("action", ""))
         return await _apply_control(action)
+
+    # ---------------------------------------------------------------- gamepad
+    @app.get("/api/gamepad")
+    async def gamepad_status(_token: str = Depends(require_token)) -> dict:
+        return runtime.executor.pad.status()
+
+    @app.post("/api/gamepad")
+    async def gamepad_action(payload: dict, _token: str = Depends(require_token)) -> dict:
+        """Direct pad control from the phone: {button|dpad|stick|trigger|reset}."""
+        kind = str(payload.get("kind", payload.get("type", "button"))).lower()
+        params = {k: v for k, v in payload.items() if k not in {"kind", "type"}}
+        try:
+            action = Action.from_dict({"type": f"pad_{kind}", **params})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        try:
+            result = runtime.executor.execute(action)
+        except Exception as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True, "result": result, "state": runtime.executor.pad.status()}
+
+    @app.post("/api/gamepad/profile")
+    async def gamepad_profile(file: UploadFile = File(...), name: str | None = Query(default=None),
+                              _token: str = Depends(require_token)) -> dict:
+        """Upload a Virtual Controller .vcd (or PC Auto .json) profile and activate it."""
+        raw = await file.read()
+        if len(raw) > 2 * 1024 * 1024:
+            raise HTTPException(413, "profile too large")
+        text = raw.decode("utf-8", errors="replace")
+        label = name or Path(file.filename or "profile.vcd").stem
+        try:
+            profile = (PadProfile.from_dict(json.loads(text))
+                       if (file.filename or "").lower().endswith(".json")
+                       else PadProfile.from_vcd(text, name=label))
+        except Exception as exc:
+            raise HTTPException(400, f"cannot parse profile: {exc}") from exc
+        result = runtime.executor.pad.apply_profile(profile)
+        return {"ok": True, "result": result, "profile": profile.to_dict()}
+
+    # ----------------------------------------------------------------- remote
+    @app.get("/api/remote/anydesk")
+    async def anydesk_status(_token: str = Depends(require_token)) -> dict:
+        from pcauto.remote import anydesk
+
+        return anydesk.status()
+
+    @app.post("/api/remote/anydesk")
+    async def anydesk_start(payload: dict, _token: str = Depends(require_token)) -> dict:
+        """Start AnyDesk, optionally set an unattended password, return ID + password."""
+        from pcauto.remote import anydesk
+
+        action = str(payload.get("action", "start")).lower()
+        if action == "status":
+            return anydesk.status()
+        password = str(payload.get("password", "") or "")
+        if not password:
+            password = "".join(secrets.choice("23456789abcdefghjkmnpqrstuvwxyz") for _ in range(10))
+        info = anydesk.prepare(password=password, start=True)
+        if not info.get("installed"):
+            return info
+        hub.broadcast({"t": "log", "level": "info",
+                       "text": f"AnyDesk ready: id {info.get('id') or 'unknown'}"})
+        return info
 
     # ------------------------------------------------------------------ uploads
     @app.post("/api/upload")

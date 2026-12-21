@@ -95,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"TinyTask (PC Auto {__version__})")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    run = sub.add_parser("run", help="play a .pcascript file")
+    run = sub.add_parser("run", aliases=["play"], help="play a .pcascript file")
     run.add_argument("file")
     run.add_argument("--speed", type=float, default=0)
     run.add_argument("--loop", type=int, default=0)

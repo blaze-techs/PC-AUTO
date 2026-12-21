@@ -1,0 +1,8 @@
+pad profile examples/jumpig.vcd
+pad press a
+wait 0.2
+pad release a
+pad stick left 0.6 -0.8
+pad trigger rt 1
+pad reset
+finish

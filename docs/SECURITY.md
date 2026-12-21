@@ -50,6 +50,23 @@ Phone: 192.168.1.20:8765  +  481920   →  token
 5. Review `~/.pcauto/logs/pcauto.log` after unattended runs.
 6. Revoke tokens for devices you no longer use.
 
+## Virtual gamepad and AnyDesk
+
+* Pad actions (`pad_button`, `pad_dpad`, `pad_stick`, `pad_trigger`, `pad_reset`)
+  are classified `safe`: they only touch a virtual device and cannot change files.
+  `pad_profile` is `safe` too, but a profile path ending in an executable suffix
+  (`.exe`, `.bat`, `.ps1`, `.dll`, `.msi`) requires approval, so a crafted script
+  cannot make PC Auto launch something.
+* `.vcd` profiles are parsed as data (INI, no code execution). Uploads are capped
+  at 2 MB and rejected with a parse error rather than a crash.
+* `POST /api/remote/anydesk` **returns an unattended-access password to any paired
+  device**. That is the point of the feature, but it means a stolen phone token
+  gives full desktop access through AnyDesk. Mitigations: pair only devices you
+  control, revoke tokens you no longer use, and do not enable the AnyDesk handoff
+  on machines you share. The password is generated per call unless you pass one.
+* PC Auto never installs a kernel driver for the pad. ViGEmBus or vJoy is a
+  separate, user-installed component; PC Auto only talks to it.
+
 ## Reporting
 
 This is a personal-automation prototype, not a hardened product. If you deploy it

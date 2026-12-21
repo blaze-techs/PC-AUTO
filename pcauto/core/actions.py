@@ -26,6 +26,12 @@ SCHEMA: dict[str, set[str]] = {
     "speak": {"text"},
     "ask": {"text"},
     "screenshot": set(),
+    "pad_button": {"button", "pressed"},
+    "pad_dpad": {"direction"},
+    "pad_stick": {"stick", "x", "y"},
+    "pad_trigger": {"trigger", "value"},
+    "pad_profile": {"path", "text", "action"},
+    "pad_reset": set(),
     "finish": {"summary"},
 }
 
@@ -55,6 +61,18 @@ ALIASES = {
     "done": "finish",
     "complete": "finish",
     "stop": "finish",
+    "gamepad_button": "pad_button",
+    "gamepad_press": "pad_button",
+    "pad_press": "pad_button",
+    "controller_button": "pad_button",
+    "gamepad_dpad": "pad_dpad",
+    "pad_hat": "pad_dpad",
+    "gamepad_stick": "pad_stick",
+    "pad_joystick": "pad_stick",
+    "gamepad_trigger": "pad_trigger",
+    "pad_load_profile": "pad_profile",
+    "gamepad_profile": "pad_profile",
+    "pad_clear": "pad_reset",
 }
 
 _NUMERIC = {"x", "y", "to_x", "to_y", "dx", "dy", "clicks", "seconds", "duration", "interval", "timeout"}
@@ -78,7 +96,8 @@ class Action:
             raise ValueError(f"action must be an object, got {type(raw).__name__}")
 
         data = dict(raw)
-        type_ = str(data.pop("type", data.pop("action", data.pop("name", "")))).strip().lower()
+        # pop lazily: a dict may carry both "type" and an "action" parameter
+        type_ = str(data.pop("type", None) or data.pop("action", None) or data.pop("name", "")).strip().lower()
         if not type_:
             raise ValueError("action is missing a type")
         type_ = ALIASES.get(type_, type_)
@@ -130,6 +149,21 @@ class Action:
             button = p.get("button", "left")
             if button not in {"left", "right", "middle"}:
                 raise ValueError(f"unsupported mouse button: {button}")
+        if self.type == "pad_button" and not str(p.get("button", "")).strip():
+            raise ValueError("pad_button requires a button such as 'a' or 'lb'")
+        if self.type == "pad_dpad" and not str(p.get("direction", "")).strip():
+            raise ValueError("pad_dpad requires a direction")
+        if self.type == "pad_stick":
+            if p.get("stick", "left") not in {"left", "right"}:
+                raise ValueError("pad_stick.stick must be 'left' or 'right'")
+            for axis in ("x", "y"):
+                if axis in p and not -1.0 <= float(p[axis]) <= 1.0:
+                    raise ValueError(f"pad_stick.{axis} must be between -1 and 1")
+        if self.type == "pad_trigger":
+            if p.get("trigger", "lt") not in {"lt", "rt"}:
+                raise ValueError("pad_trigger.trigger must be 'lt' or 'rt'")
+        if self.type == "pad_profile" and not (p.get("path") or p.get("text") or p.get("action") == "clear"):
+            raise ValueError("pad_profile requires a path, inline text or action='clear'")
 
     # ------------------------------------------------------------- accessors
     @property
@@ -170,6 +204,18 @@ class Action:
             return f"ask {str(p.get('text', ''))[:60]!r}"
         if t == "screenshot":
             return "capture screenshot"
+        if t == "pad_button":
+            return f"pad {'press' if p.get('pressed', True) else 'release'} {p.get('button')}"
+        if t == "pad_dpad":
+            return f"pad dpad {p.get('direction')}"
+        if t == "pad_stick":
+            return f"pad {p.get('stick', 'left')} stick ({p.get('x', 0)}, {p.get('y', 0)})"
+        if t == "pad_trigger":
+            return f"pad {p.get('trigger', 'lt')} {p.get('value', 0)}"
+        if t == "pad_profile":
+            return f"pad profile {p.get('path') or p.get('action') or 'inline'}"
+        if t == "pad_reset":
+            return "pad reset"
         if t == "finish":
             return f"finish: {p.get('summary', '')}"
         return t
@@ -185,6 +231,12 @@ def _coerce(params: dict[str, Any], type_: str) -> dict[str, Any]:
             out[key] = value
             continue
         if key in _NUMERIC and value is not None:
+            if type_ == "pad_stick" and key in {"x", "y"}:
+                out[key] = float(value)
+                continue
+            if type_ == "pad_trigger" and key == "value":
+                out[key] = float(value)
+                continue
             try:
                 out[key] = float(value) if key in {"seconds", "duration", "interval"} else int(float(value))
             except (TypeError, ValueError):
@@ -198,6 +250,19 @@ def _coerce(params: dict[str, Any], type_: str) -> dict[str, Any]:
         out.setdefault("interval", 0.02)
     if type_ == "scroll" and "dy" not in out and "dx" not in out:
         out["dy"] = -3
+    if type_ == "pad_button":
+        out.setdefault("pressed", True)
+        if isinstance(out["pressed"], str):
+            out["pressed"] = out["pressed"].strip().lower() not in {"false", "0", "no", "off", "up"}
+    if type_ == "pad_stick":
+        out.setdefault("stick", "left")
+        out["x"] = float(out.get("x", 0))
+        out["y"] = float(out.get("y", 0))
+    if type_ == "pad_trigger":
+        out.setdefault("trigger", "lt")
+        out["value"] = float(out.get("value", 1))
+    if type_ == "pad_dpad":
+        out["direction"] = str(out.get("direction", "none")).strip().lower()
     if type_ == "finish":
         out.setdefault("summary", "task complete")
     return out
@@ -279,7 +344,43 @@ def parse_line(line: str) -> Action:
         return Action.from_dict({"type": "annotate", "shape": shape})
     if cmd in {"finish", "done", "stop"}:
         return Action.from_dict({"type": "finish", "summary": unquote(rest) or "done"})
+    if cmd in {"pad", "gamepad"}:
+        return _parse_pad(rest)
     raise ValueError(f"unknown script command: {cmd!r}")
+
+
+def _parse_pad(rest: str) -> Action:
+    """``pad press a``, ``pad release lb``, ``pad dpad up``, ``pad stick left 0.5 -1``,
+    ``pad trigger rt 0.8``, ``pad profile path.vcd``, ``pad reset``."""
+    parts = rest.split()
+    if not parts:
+        raise ValueError("pad needs a sub-command: press, release, dpad, stick, trigger, profile, reset")
+    sub, args = parts[0].lower(), parts[1:]
+    if sub in {"press", "release"}:
+        if not args:
+            raise ValueError(f"pad {sub} needs a button name")
+        return Action.from_dict({"type": "pad_button", "button": args[0], "pressed": sub == "press"})
+    if sub in {"dpad", "hat"}:
+        return Action.from_dict({"type": "pad_dpad", "direction": args[0] if args else "none"})
+    if sub in {"stick", "joystick"}:
+        stick = args[0] if args and args[0].lower() in {"left", "right"} else "left"
+        nums = args[1:] if stick == args[0] and args and args[0].lower() in {"left", "right"} else args
+        if len(nums) < 2:
+            raise ValueError("pad stick needs x y, e.g. 'pad stick left 0.5 -1'")
+        return Action.from_dict({"type": "pad_stick", "stick": stick, "x": float(nums[0]), "y": float(nums[1])})
+    if sub == "trigger":
+        trigger = args[0].lower() if args else "lt"
+        value = float(args[1]) if len(args) > 1 else 1.0
+        return Action.from_dict({"type": "pad_trigger", "trigger": trigger, "value": value})
+    if sub == "profile":
+        if not args:
+            raise ValueError("pad profile needs a path or 'clear'")
+        if args[0].lower() == "clear":
+            return Action.from_dict({"type": "pad_profile", "action": "clear"})
+        return Action.from_dict({"type": "pad_profile", "path": " ".join(args)})
+    if sub == "reset":
+        return Action.from_dict({"type": "pad_reset"})
+    raise ValueError(f"unknown pad sub-command: {sub!r}")
 
 
 def unquote(value: str) -> str:

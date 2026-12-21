@@ -90,6 +90,11 @@ class Script:
 
 def load(path: str | Path) -> Script:
     path = Path(path)
+    if path.suffix.lower() == ".rec":
+        raise ValueError(
+            "TinyTask .rec is a packed binary recording that PC Auto does not decode; "
+            "re-record with `TinyTask record` or export to .pcascript first"
+        )
     raw = path.read_text(encoding="utf-8")
     if path.suffix.lower() in {".json"} or raw.lstrip().startswith("{"):
         data = json.loads(raw)

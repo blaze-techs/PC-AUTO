@@ -71,6 +71,9 @@ def action_from_op(payload: dict) -> Action:
         "key": "key", "press": "key", "wait": "wait", "open": "open",
         "shell": "shell", "annotate": "annotate", "speak": "speak",
         "screenshot": "screenshot", "finish": "finish",
+        "pad": "pad_button", "pad_button": "pad_button", "pad_press": "pad_button",
+        "pad_dpad": "pad_dpad", "pad_stick": "pad_stick", "pad_trigger": "pad_trigger",
+        "pad_profile": "pad_profile", "pad_reset": "pad_reset",
     }
     if op not in mapping:
         raise ValueError(f"unknown op {op!r}")
@@ -104,6 +107,8 @@ class Controller:
             return {"ok": True, "x": x, "y": y}
         if op == "quit":
             return {"ok": True, "quit": True}
+        if op == "pad_status":
+            return {"ok": True, **self.executor.pad.status()}
         if op == "shell" and not self.allow_shell:
             return {"ok": False, "error": "shell is disabled; start with --allow-shell"}
         try:
@@ -117,7 +122,11 @@ class Controller:
             return {"ok": False, "error": str(exc)}
 
     def release_all(self) -> None:
-        """Best effort: never leave a button pressed."""
+        """Best effort: never leave a button pressed, including on the virtual pad."""
+        try:
+            self.executor.pad.reset()
+        except Exception:
+            pass
         try:
             for button in list(self._held_buttons):
                 self.backend.click(None, None, button=button)

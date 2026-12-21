@@ -11,14 +11,17 @@ Windows executables and one APK.
 ## Layout
 
 ```
-pcauto/core/     actions, capture, executor, safety, agent, llm, asr, video, script, hud, backends
+pcauto/core/     actions, capture, executor, safety, gamepad, agent, llm, asr, video, script, hud
 pcauto/server/   FastAPI app, connection hub, browser console
 pcauto/desktop/  main.py (PCAuto), vcontroller.py, tinytask.py
+pcauto/remote/   anydesk.py (full remote desktop handoff)
 pcauto/cli.py    `pcauto` command line (serve/prompt/script/doctor/pair/devices)
-android/         plain Java app, no Gradle
+android/         plain Java app, no Gradle (Screen tab + Gamepad tab)
+examples/        gamepad.pcascript, jumpig.vcd (a real Virtual Controller profile)
 packaging/       PyInstaller specs + requirements-win.txt
 scripts/         build_apk.sh (aapt2 only), build_exe.sh (Wine), build_exe.ps1
-tests/           pytest, 39 tests, no real input injection
+docs/            ARCHITECTURE, PROTOCOL, SECURITY, ANDROID, REPLICA-NOTES
+tests/           pytest, 55 tests, no real input injection
 ```
 
 ## Commands
@@ -44,10 +47,12 @@ python -m pcauto.cli doctor            # environment report
 
 ## Gotchas (learned the hard way)
 
-* `PyInstaller 6.x` dies under Wine (`isolated` subprocess IPC). The Wine build
-  pins `pyinstaller==4.10` + Python 3.10; `packaging/requirements-win.txt` keeps
-  `pydantic<2` because pydantic-core needs `bcryptprimitives.dll`, missing in
-  Wine 5. Native Windows CI uses Python 3.11 and the same spec files.
+* PyInstaller's isolated hook discovery dies under Wine with exit code
+  `0x80000000` when a package in the env crashes on import. The culprit here was
+  `numpy` (Wine 5 segfaults importing it), so numpy must stay out of
+  `packaging/requirements-win.txt`; `pcauto/core/video.py` uses PIL
+  `ImageChops` instead. `pydantic<2` stays pinned because pydantic-core needs
+  `bcryptprimitives.dll`, missing in Wine 5.
 * PyInstaller 4.10 does not pick up `pydantic.dataclasses`; the spec adds
   `collect_submodules("pydantic")`.
 * Wine needs stdout to be a pipe: `wine app.exe 2>&1 | cat`, not `> file`
@@ -55,11 +60,19 @@ python -m pcauto.cli doctor            # environment report
 * `SPECPATH` inside a spec is a **directory**, not the spec file path.
 * Screen capture cannot work under Wine without an X display; the frame stream
   logs a throttled warning and keeps serving.
+* `Action._coerce` casts `_NUMERIC` keys to `int`, which silently truncates
+  `pad_stick.x/y` and `pad_trigger.value`; those types bypass the cast.
+* `Action.from_dict` must pop `type` lazily: `data.pop("type", data.pop("action", ...))`
+  evaluates the default eagerly and eats an `action` parameter.
+* Virtual Controller `.vcd` hat bindings encode direction in `Output.Modifier`
+  (2=up, 3=down, 4=left, 5=right) and repeat each key with a release binding
+  (`0xF4`+); import dedupes them.
 
 ## Status / next steps
 
 * Working: agent loop, offline planner, safety gate, scripts, video planning,
-  pairing, phone remote, HUD, both build pipelines.
+  pairing, phone remote, HUD, virtual gamepad (`.vcd` import, APK Gamepad tab),
+  AnyDesk handoff, both build pipelines.
 * Not done: on-device ASR (uses PC-side faster-whisper or OpenAI API), WebRTC
   transport (JPEG-over-WebSocket today), code-signed installers, Play Store
   packaging.

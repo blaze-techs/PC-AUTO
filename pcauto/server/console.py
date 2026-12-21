@@ -25,6 +25,10 @@ button{background:#1d2229;color:#e6e8eb;border:1px solid #2f3640;border-radius:6
 button:hover{background:#262d36}
 button.danger{background:#7f1d1d;border-color:#a33}
 button.primary{background:#1b5e20;border-color:#2e7d32}
+.pad .row{display:flex;gap:6px;margin:6px 0;align-items:center}
+.pad button{flex:1;padding:9px 4px}
+details{margin-top:12px;border:1px solid #2f3640;border-radius:8px;padding:8px}
+summary{cursor:pointer;font-size:13px;color:#9aa4af}
 form{display:flex;gap:6px;padding:10px;border-top:1px solid #23272e}
 input,textarea{flex:1;background:#12151a;border:1px solid #2f3640;border-radius:6px;color:#e6e8eb;padding:8px}
 #pair{max-width:520px;margin:80px auto;background:#12151a;border:1px solid #23272e;border-radius:10px;padding:22px}
@@ -50,6 +54,26 @@ small{color:#8b949e}
       <button id="btnStop" class="danger">Stop</button><button id="btnApprove">Approve</button>
       <button id="btnDeny">Deny</button><button id="btnTakeover">Take over</button>
     </div>
+    <details id="padsection">
+      <summary>Virtual gamepad</summary>
+      <div class="pad">
+        <div class="row"><button data-pad="lb">LB</button><button data-pad="y">Y</button>
+          <button data-pad="x">X</button><button data-pad="rb">RB</button></div>
+        <div class="row"><button data-pad="back">Back</button><button data-pad="b">B</button>
+          <button data-pad="a">A</button><button data-pad="start">Start</button></div>
+        <div class="row"><button data-pad="dpad_up">Up</button><button data-pad="dpad_left">Left</button>
+          <button data-pad="dpad_right">Right</button><button data-pad="dpad_down">Down</button></div>
+        <div class="row"><button id="padReset">Reset</button><span id="padstate"><small>idle</small></span></div>
+      </div>
+      <form id="vcdform"><input type="file" id="vcd" accept=".vcd,.json">
+        <button class="primary">Load profile</button></form>
+      <p id="paderr" class="error"></p>
+    </details>
+    <details id="remotesection">
+      <summary>Full remote desktop (AnyDesk)</summary>
+      <p id="anydeskinfo"><small>checking...</small></p>
+      <button id="btnAnyDesk">Start AnyDesk</button>
+    </details>
   </aside>
 </main>
 <script>
@@ -119,6 +143,51 @@ $('btnStop').onclick = control('stop');
 $('btnApprove').onclick = control('approve');
 $('btnDeny').onclick = control('deny');
 $('btnTakeover').onclick = control('takeover');
+$('vcdform').onsubmit = async (e) => {
+  e.preventDefault();
+  const file = $('vcd').files[0]; if (!file) return;
+  $('paderr').textContent = '';
+  const body = new FormData(); body.append('file', file);
+  const res = await fetch('/api/gamepad/profile', {method:'POST',
+    headers:{'Authorization': 'Bearer ' + token}, body});
+  const data = await res.json();
+  if (!res.ok) { $('paderr').textContent = data.detail || 'load failed'; return; }
+  log('pad profile: ' + data.result, 'info');
+  $('padstate').innerHTML = '<small>' + data.result + '</small>';
+};
+$('padReset').onclick = async () => {
+  await fetch('/api/gamepad', {method:'POST', headers:{'Content-Type':'application/json',
+    'Authorization':'Bearer ' + token}, body: JSON.stringify({kind:'reset'})});
+  $('padstate').innerHTML = '<small>idle</small>';
+};
+document.querySelectorAll('[data-pad]').forEach((btn) => {
+  const name = btn.dataset.pad;
+  btn.onmousedown = () => fetch('/api/gamepad', {method:'POST', headers:{'Content-Type':'application/json',
+      'Authorization':'Bearer ' + token},
+      body: JSON.stringify({kind: name.startsWith('dpad') ? 'dpad' : 'button',
+                            button: name, direction: name.replace('dpad_', ''), pressed: true})});
+  btn.onmouseup = () => fetch('/api/gamepad', {method:'POST', headers:{'Content-Type':'application/json',
+      'Authorization':'Bearer ' + token},
+      body: JSON.stringify({kind: name.startsWith('dpad') ? 'dpad' : 'button',
+                            button: name, direction: 'none', pressed: false})});
+});
+async function refreshAnyDesk(){
+  const res = await fetch('/api/remote/anydesk', {headers:{'Authorization':'Bearer ' + token}});
+  if (!res.ok) return;
+  const d = await res.json();
+  $('anydeskinfo').innerHTML = d.installed
+    ? `<small>ID <b>${d.id || 'unknown'}</b>${d.version ? ' - v' + d.version : ''}</small>`
+    : `<small>${d.hint}</small>`;
+}
+$('btnAnyDesk').onclick = async () => {
+  const res = await fetch('/api/remote/anydesk', {method:'POST', headers:{'Content-Type':'application/json',
+    'Authorization':'Bearer ' + token}, body: JSON.stringify({action:'start'})});
+  const d = await res.json();
+  if (!d.installed) { $('anydeskinfo').innerHTML = `<small>${d.hint}</small>`; return; }
+  $('anydeskinfo').innerHTML = `<small>ID <b>${d.id}</b> - password <b>${d.password || '-'}</b></small>`;
+  log('AnyDesk ready: ' + d.id, 'info');
+};
+refreshAnyDesk();
 if (token) connect();
 </script></body></html>
 """

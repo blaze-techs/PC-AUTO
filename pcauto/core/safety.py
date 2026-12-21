@@ -126,7 +126,14 @@ def classify(action: Action) -> Decision:
     if t == "finish":
         return Decision(SAFE)
 
-    if t in {"move", "click", "drag", "scroll", "wait", "annotate", "speak", "ask", "screenshot"}:
+    if t == "pad_profile":
+        path = str(p.get("path", ""))
+        if path and path.lower().endswith((".exe", ".bat", ".cmd", ".ps1", ".dll", ".msi")):
+            return Decision(CONFIRM, "loading a profile from an executable file", "pad_profile_binary")
+        return Decision(SAFE)
+
+    if t in {"move", "click", "drag", "scroll", "wait", "annotate", "speak", "ask", "screenshot",
+             "pad_button", "pad_dpad", "pad_stick", "pad_trigger", "pad_reset"}:
         return Decision(SAFE)
 
     return Decision(CONFIRM, f"unknown action type {t}", t)

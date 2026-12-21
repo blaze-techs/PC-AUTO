@@ -129,27 +129,23 @@ def ocr(image) -> str:
 
 def detect_events(frames: list, threshold: float = 12.0, min_area: int = 240) -> list[Event]:
     """Localise frame-to-frame changes to guess where the human clicked."""
-    try:
-        import numpy as np
-    except Exception:  # pragma: no cover
-        return []
+    from PIL import ImageChops
 
     events: list[Event] = []
     for index in range(1, len(frames)):
-        a = np.asarray(frames[index - 1].convert("L").resize((320, 180)), dtype=np.int16)
-        b = np.asarray(frames[index].convert("L").resize((320, 180)), dtype=np.int16)
-        diff = np.abs(b - a)
-        mask = diff > threshold
-        area = int(mask.sum())
-        if area < min_area // 20:
+        a = frames[index - 1].convert("L").resize((320, 180))
+        b = frames[index].convert("L").resize((320, 180))
+        mask = ImageChops.difference(a, b).point(lambda v: 255 if v > threshold else 0)
+        box = mask.getbbox()
+        if box is None:
             continue
-        ys, xs = np.nonzero(mask)
-        if len(xs) == 0:
+        area = mask.histogram()[255]
+        if area < min_area // 20:
             continue
         scale_x = frames[index].width / 320
         scale_y = frames[index].height / 180
-        bbox = (int(xs.min() * scale_x), int(ys.min() * scale_y),
-                int(xs.max() * scale_x), int(ys.max() * scale_y))
+        bbox = (int(box[0] * scale_x), int(box[1] * scale_y),
+                int(box[2] * scale_x), int(box[3] * scale_y))
         full = (bbox[2] - bbox[0]) > frames[index].width * 0.55
         kind = "navigate" if full else "click"
         text = ocr(frames[index]) if kind == "click" else ""

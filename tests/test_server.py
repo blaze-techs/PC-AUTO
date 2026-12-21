@@ -134,3 +134,60 @@ def test_hub_fanout_uses_protocol_frames(runtime):
     assert socket.binaries
     meta, payload = decode_frame_header(socket.binaries[0])
     assert meta["seq"] == 3 and payload == b"jpegbytes"
+
+
+def test_gamepad_endpoints(client):
+    token = pair(client).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    status = client.get("/api/gamepad", headers=headers)
+    assert status.status_code == 200
+    assert status.json()["backend"] in {"dry", "vigem", "vjoy"}
+
+    press = client.post("/api/gamepad", headers=headers, json={"kind": "button", "button": "a"})
+    assert press.status_code == 200
+    assert "a" in press.json()["state"]["buttons"]
+
+    release = client.post("/api/gamepad", headers=headers,
+                          json={"kind": "button", "button": "a", "pressed": False})
+    assert "a" not in release.json()["state"]["buttons"]
+
+    stick = client.post("/api/gamepad", headers=headers,
+                        json={"kind": "stick", "stick": "left", "x": 0.5, "y": -0.5})
+    assert stick.json()["state"]["left_stick"] == [0.5, -0.5]
+
+    bad = client.post("/api/gamepad", headers=headers, json={"kind": "button", "button": "nope"})
+    assert bad.status_code == 400
+
+
+def test_gamepad_requires_token(client):
+    assert client.get("/api/gamepad").status_code == 401
+    assert client.post("/api/gamepad", json={"kind": "button", "button": "a"}).status_code == 401
+
+
+def test_gamepad_profile_upload(client):
+    token = pair(client).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    vcd = (
+        'Binding.Bind0.Input.Device.Name = "Keyboard"\n'
+        "Binding.Bind0.Input.Control = 1\n"
+        "Binding.Bind0.Input.Number = 106\n"
+        'Binding.Bind0.Output.Device.Name = "vXbox 1"\n'
+        "Binding.Bind0.Output.Control = 1\n"
+        "Binding.Bind0.Output.Number = 4096\n"
+    )
+    response = client.post("/api/gamepad/profile", headers=headers,
+                           files={"file": ("pad.vcd", vcd, "text/plain")})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["profile"]["name"] == "pad"
+    assert body["profile"]["bindings"][0]["value"] == "a"
+
+
+def test_anydesk_status_endpoint(client):
+    token = pair(client).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    info = client.get("/api/remote/anydesk", headers=headers).json()
+    assert "installed" in info and "id" in info
+    if not info["installed"]:
+        assert info["hint"]

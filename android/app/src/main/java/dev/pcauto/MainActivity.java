@@ -9,11 +9,14 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Canvas;
 import android.graphics.Matrix;
+import android.graphics.Paint;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.text.SpannableStringBuilder;
@@ -61,6 +64,8 @@ public class MainActivity extends Activity {
     private static final int OK = Color.parseColor("#81C784");
     private static final int REQ_AUDIO = 11;
     private static final int REQ_FILE = 12;
+    private static final int REQ_VCD = 13;
+    private static final int STAGE_ID = 0x0CA001;
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -83,6 +88,10 @@ public class MainActivity extends Activity {
     private ProgressBar progress;
     private ScrollView logScroll;
     private Button connectButton;
+    private View padPanel;
+    private Button tabScreen;
+    private Button tabPad;
+    private TextView padState;
     private Button micButton;
 
     private int pcWidth = 1280;
@@ -125,8 +134,58 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(BG);
 
         root.addView(buildHeader());
+        root.addView(buildTabs());
+        root.addView(buildStage());
+        padPanel = buildPad();
+        padPanel.setVisibility(View.GONE);
+        root.addView(padPanel);
+        root.addView(buildControls());
+        root.addView(buildLog());
+        return root;
+    }
 
+    private View buildTabs() {
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setPadding(dp(10), 0, dp(10), dp(4));
+
+        tabScreen = new Button(this);
+        tabScreen.setText("Screen");
+        tabScreen.setAllCaps(false);
+        tabScreen.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showPanel(false);
+            }
+        });
+        tabPad = new Button(this);
+        tabPad.setText("Gamepad");
+        tabPad.setAllCaps(false);
+        tabPad.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showPanel(true);
+            }
+        });
+        tabs.addView(tabScreen, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        tabs.addView(tabPad, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return tabs;
+    }
+
+    private void showPanel(boolean pad) {
+        if (padPanel == null) {
+            return;
+        }
+        padPanel.setVisibility(pad ? View.VISIBLE : View.GONE);
+        View stage = findViewById(STAGE_ID);
+        if (stage != null) {
+            stage.setVisibility(pad ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private View buildStage() {
         FrameLayout stage = new FrameLayout(this);
+        stage.setId(STAGE_ID);
         LinearLayout.LayoutParams stageParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         stage.setLayoutParams(stageParams);
@@ -165,10 +224,7 @@ public class MainActivity extends Activity {
         progressParams.gravity = Gravity.BOTTOM;
         stage.addView(progress, progressParams);
 
-        root.addView(stage);
-        root.addView(buildControls());
-        root.addView(buildLog());
-        return root;
+        return stage;
     }
 
     private View buildHeader() {
@@ -689,6 +745,273 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ------------------------------------------------------------------- gamepad
+    private View buildPad() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(10), dp(6), dp(10), dp(10));
+        scroll.addView(col);
+
+        col.addView(padRow(new String[][]{{"LB", "lb"}, {"Y", "y"}, {"X", "x"}, {"RB", "rb"}}, false));
+        col.addView(padRow(new String[][]{{"Back", "back"}, {"B", "b"}, {"A", "a"}, {"Start", "start"}}, false));
+        col.addView(padRow(new String[][]{{"", ""}, {"Up", "up"}, {"", ""}}, true));
+        col.addView(padRow(new String[][]{{"Left", "left"}, {"", ""}, {"Right", "right"}}, true));
+        col.addView(padRow(new String[][]{{"", ""}, {"Down", "down"}, {"", ""}}, true));
+
+        LinearLayout sticks = new LinearLayout(this);
+        sticks.setOrientation(LinearLayout.HORIZONTAL);
+        sticks.setPadding(0, dp(8), 0, dp(8));
+        StickView left = new StickView("left");
+        StickView right = new StickView("right");
+        LinearLayout.LayoutParams stickParams = new LinearLayout.LayoutParams(0, dp(120), 1f);
+        stickParams.setMargins(dp(4), 0, dp(4), 0);
+        sticks.addView(left, stickParams);
+        sticks.addView(right, new LinearLayout.LayoutParams(0, dp(120), 1f));
+        col.addView(sticks);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        Button reset = new Button(this);
+        reset.setText("Reset");
+        reset.setAllCaps(false);
+        reset.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                JSONObject payload = new JSONObject();
+                try {
+                    payload.put("kind", "reset");
+                } catch (JSONException ignored) {
+                }
+                sendPad(payload);
+                padState.setText("gamepad reset");
+            }
+        });
+        Button anydesk = new Button(this);
+        anydesk.setText("Full remote");
+        anydesk.setAllCaps(false);
+        anydesk.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showAnyDesk();
+            }
+        });
+        Button loadVcd = new Button(this);
+        loadVcd.setText(".vcd");
+        loadVcd.setAllCaps(false);
+        loadVcd.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickVcd();
+            }
+        });
+        actions.addView(reset, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        actions.addView(anydesk, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        actions.addView(loadVcd, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        col.addView(actions);
+
+        padState = new TextView(this);
+        padState.setTextColor(MUTED);
+        padState.setTextSize(12);
+        padState.setText("hold buttons, drag the sticks");
+        col.addView(padState);
+        return scroll;
+    }
+
+    private View padRow(String[][] items, boolean dpad) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (String[] item : items) {
+            if (item[0].isEmpty()) {
+                View spacer = new View(this);
+                row.addView(spacer, new LinearLayout.LayoutParams(0, dp(48), 1f));
+                continue;
+            }
+            Button button = padButton(item[0], item[1], dpad);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(48), 1f);
+            params.setMargins(dp(3), dp(3), dp(3), dp(3));
+            row.addView(button, params);
+        }
+        return row;
+    }
+
+    private Button padButton(String label, final String name, final boolean dpad) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setTextSize(13);
+        button.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_UP
+                        && action != MotionEvent.ACTION_CANCEL) {
+                    return false;
+                }
+                boolean pressed = action == MotionEvent.ACTION_DOWN;
+                JSONObject payload = new JSONObject();
+                try {
+                    if (dpad) {
+                        payload.put("kind", "dpad");
+                        payload.put("direction", pressed ? name : "none");
+                    } else {
+                        payload.put("kind", "button");
+                        payload.put("button", name);
+                        payload.put("pressed", pressed);
+                    }
+                } catch (JSONException ignored) {
+                }
+                sendPad(payload);
+                return false;
+            }
+        });
+        return button;
+    }
+
+    private void sendPad(final JSONObject payload) {
+        if (!ws.isOpen()) {
+            toast("connect first");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Api.postJson("http://" + host + ":" + port + "/api/gamepad", token, payload.toString());
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            padState.setText("pad error: " + e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "pcauto-pad").start();
+    }
+
+    private void showAnyDesk() {
+        if (!ws.isOpen()) {
+            toast("connect first");
+            return;
+        }
+        log("asking the PC for AnyDesk…", MUTED);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject response = Api.postJson("http://" + host + ":" + port + "/api/remote/anydesk",
+                            token, "{\"action\":\"start\"}");
+                    final String message = response.optBoolean("installed")
+                            ? "AnyDesk ID: " + response.optString("id", "unknown")
+                            + "\n\nPassword: " + response.optString("password", "-")
+                            + "\n\nOpen the AnyDesk app on this phone and connect to that ID."
+                            : response.optString("hint", "AnyDesk is not installed on the PC.");
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("Full remote desktop")
+                                    .setMessage(message)
+                                    .setPositiveButton("OK", null)
+                                    .show();
+                            log("AnyDesk: " + response.optString("id", "n/a"), OK);
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            log("AnyDesk failed: " + e.getMessage(), ERROR);
+                        }
+                    });
+                }
+            }
+        }, "pcauto-anydesk").start();
+    }
+
+    private void pickVcd() {
+        if (!ws.isOpen()) {
+            toast("connect first");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, REQ_VCD);
+        } catch (Exception e) {
+            toast("no file picker available");
+        }
+    }
+
+    /** Virtual stick: drag inside the circle, released back to centre. */
+    private class StickView extends View {
+        private final String side;
+        private float nx = 0f;
+        private float ny = 0f;
+        private long lastSent = 0L;
+
+        StickView(String side) {
+            super(MainActivity.this);
+            this.side = side;
+            setBackgroundColor(SURFACE);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            float radius = Math.min(getWidth(), getHeight()) / 2f - dp(4);
+            paint.setColor(Color.parseColor("#2F3640"));
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dp(2));
+            canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, radius, paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(ACCENT);
+            canvas.drawCircle(getWidth() / 2f + nx * radius * 0.6f,
+                    getHeight() / 2f + ny * radius * 0.6f, dp(16), paint);
+            paint.setColor(MUTED);
+            paint.setTextSize(dp(10));
+            canvas.drawText(side, dp(8), dp(16), paint);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            float halfW = Math.max(1f, getWidth() / 2f - dp(16));
+            float halfH = Math.max(1f, getHeight() / 2f - dp(16));
+            nx = Math.max(-1f, Math.min(1f, (event.getX() - getWidth() / 2f) / halfW));
+            ny = Math.max(-1f, Math.min(1f, (event.getY() - getHeight() / 2f) / halfH));
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                nx = 0f;
+                ny = 0f;
+                sendStick();
+            } else {
+                long now = SystemClock.uptimeMillis();
+                if (now - lastSent >= 40) {
+                    lastSent = now;
+                    sendStick();
+                }
+            }
+            invalidate();
+            return true;
+        }
+
+        private void sendStick() {
+            JSONObject payload = new JSONObject();
+            try {
+                payload.put("kind", "stick");
+                payload.put("stick", side);
+                payload.put("x", (double) nx);
+                payload.put("y", (double) ny);
+            } catch (JSONException ignored) {
+            }
+            sendPad(payload);
+        }
+    }
+
     // ------------------------------------------------------------------ uploads
     private void pickFile() {
         if (!ws.isOpen()) {
@@ -708,7 +1031,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_FILE || resultCode != RESULT_OK || data == null || data.getData() == null) {
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+        if (requestCode == REQ_VCD) {
+            uploadProfile(data.getData());
+            return;
+        }
+        if (requestCode != REQ_FILE) {
             return;
         }
         final Uri uri = data.getData();
@@ -755,6 +1085,33 @@ public class MainActivity extends Activity {
                 }
             }
         }, "pcauto-upload").start();
+    }
+
+    private void uploadProfile(final Uri uri) {
+        final String name = displayName(uri);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject response = Api.uploadProfile("http://" + host + ":" + port, token, name, readAll(uri));
+                    final String result = response.optString("result", "loaded");
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            padState.setText(result);
+                            log("pad profile: " + result, OK);
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            log("profile failed: " + e.getMessage(), ERROR);
+                        }
+                    });
+                }
+            }
+        }, "pcauto-vcd").start();
     }
 
     private String displayName(Uri uri) {

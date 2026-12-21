@@ -44,8 +44,19 @@ public final class Api {
 
     public static JSONObject upload(String baseUrl, String token, String filename, String mime,
                                     byte[] data) throws IOException, JSONException {
+        return postFile(baseUrl + "/api/upload", token, filename, mime, data);
+    }
+
+    /** Upload a Virtual Controller .vcd (or .json) gamepad profile. */
+    public static JSONObject uploadProfile(String baseUrl, String token, String filename,
+                                           byte[] data) throws IOException, JSONException {
+        return postFile(baseUrl + "/api/gamepad/profile", token, filename, "text/plain", data);
+    }
+
+    public static JSONObject postFile(String url, String token, String filename, String mime,
+                                      byte[] data) throws IOException, JSONException {
         String boundary = "----pcauto" + System.currentTimeMillis();
-        HttpURLConnection connection = (HttpURLConnection) new URL(baseUrl + "/api/upload").openConnection();
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
         connection.setRequestMethod("POST");
         connection.setConnectTimeout(10000);
         connection.setReadTimeout(120000);

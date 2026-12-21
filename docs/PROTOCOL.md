@@ -17,6 +17,11 @@ browser console implement the same contract.
 | POST | `/api/control` | token | `{action: start\|pause\|stop\|takeover\|approve\|deny}` |
 | GET | `/api/state` | token | agent snapshot + hub stats |
 | GET | `/api/screenshot.jpg` | token | single JPEG frame |
+| GET | `/api/gamepad` | token | pad backend, held buttons, sticks, triggers, active profile |
+| POST | `/api/gamepad` | token | `{kind: button\|dpad\|stick\|trigger\|reset, ...}` |
+| POST | `/api/gamepad/profile` | token | multipart `.vcd`/`.json` profile → activates it |
+| GET | `/api/remote/anydesk` | token | `{installed, id, version, running}` |
+| POST | `/api/remote/anydesk` | token | `{action: start\|status, password?}` → `{id, password, ready}` |
 | GET | `/api/upload/{id}` | token | upload metadata |
 | WS | `/ws/remote` | token | phone / browser |
 | WS | `/ws/desktop` | token | reserved for a detached desktop agent |
@@ -32,6 +37,7 @@ Auth is `Authorization: Bearer <token>` or `?token=<token>` for WebSockets.
 | `voice_text` | `{text}` | already-transcribed instruction |
 | `control` | `{action}` | start / pause / stop / takeover / approve / deny |
 | `tap` | `{x, y}` | click at PC coordinates (from the preview) |
+| `pad` | `{kind, button?, direction?, stick?, x?, y?, trigger?, value?, pressed?}` | virtual gamepad input |
 | `annotate` | `{shape}` | draw on the PC overlay |
 | `ping` | `{}` | keepalive |
 | *binary* | raw PCM16 16 kHz mono | microphone audio, 100 ms chunks |

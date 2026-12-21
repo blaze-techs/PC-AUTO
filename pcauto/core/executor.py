@@ -10,6 +10,7 @@ from typing import Callable
 
 from pcauto.core.actions import Action
 from pcauto.core.backend import Backend
+from pcauto.core.gamepad import PadProfile, get_gamepad
 from pcauto.core.safety import Guard
 
 log = logging.getLogger(__name__)
@@ -25,7 +26,7 @@ class Executor:
     def __init__(self, backend: Backend, guard: Guard | None = None,
                  emit: Callable[[dict], None] | None = None,
                  hud=None, capture=None, speed: float = 1.0,
-                 respect_user_input: bool = True) -> None:
+                 respect_user_input: bool = True, gamepad=None) -> None:
         self.backend = backend
         self.guard = guard or Guard()
         self.emit = emit or (lambda _m: None)
@@ -33,6 +34,7 @@ class Executor:
         self.capture = capture
         self.speed = max(0.1, speed)
         self.respect_user_input = respect_user_input
+        self._gamepad = gamepad
         self._lock = threading.Lock()
         self.cancelled = threading.Event()
         self.paused = threading.Event()
@@ -157,10 +159,41 @@ class Executor:
         if t == "screenshot":
             return self._screenshot()
 
+        if t == "pad_button":
+            return self.pad.button(str(p["button"]), bool(p.get("pressed", True)))
+
+        if t == "pad_dpad":
+            return self.pad.dpad(str(p.get("direction", "none")))
+
+        if t == "pad_stick":
+            return self.pad.stick(str(p.get("stick", "left")), float(p.get("x", 0)), float(p.get("y", 0)))
+
+        if t == "pad_trigger":
+            return self.pad.trigger(str(p.get("trigger", "lt")), float(p.get("value", 1)))
+
+        if t == "pad_profile":
+            if str(p.get("action", "")).lower() == "clear":
+                return self.pad.clear_profile()
+            if p.get("text"):
+                return self.pad.apply_profile(PadProfile.from_vcd(str(p["text"])))
+            path = os.path.expanduser(str(p.get("path", "")))
+            if not os.path.isfile(path):
+                raise ActionError(f"pad profile not found: {path}")
+            return self.pad.apply_profile(PadProfile.load(path))
+
+        if t == "pad_reset":
+            return self.pad.reset()
+
         if t == "finish":
             return f"finished: {p.get('summary', '')}"
 
         raise ActionError(f"unsupported action {t}")
+
+    @property
+    def pad(self):
+        if self._gamepad is None:
+            self._gamepad = get_gamepad()
+        return self._gamepad
 
     def _screenshot(self) -> str:
         if not self.capture:

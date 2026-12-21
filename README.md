@@ -34,11 +34,11 @@ replicas of the two small Windows helpers the original concept relies on:
 | Artifact | What it does |
 |---|---|
 | `dist/windows/PCAuto.exe` | Desktop app: overlay HUD, agent, relay server, pairing code, browser console |
-| `dist/windows/VirtualController.exe` | Isolated mouse/keyboard injection service (JSON-lines socket, token auth) |
+| `dist/windows/VirtualController.exe` | Isolated input injection service: mouse, keyboard and virtual gamepad (JSON-lines socket, token auth) |
 | `dist/windows/TinyTask.exe` | Macro recorder/player for `.pcascript` files (`record`, `run`, `show`, `convert`) |
 | `dist/PC-Auto.apk` | Android remote: live screen preview, phone microphone, prompt box, file upload, task monitor |
 
-Four ways to drive the PC:
+Five ways to drive the PC:
 
 1. **Voice** — hold *Mic* in the APK (or talk to the PC's own microphone). Audio is
    streamed as 16 kHz PCM, a VAD splits utterances, speech-to-text turns them into
@@ -48,6 +48,12 @@ Four ways to drive the PC:
    reads on-screen text with OCR, and reconstructs an executable step list.
 4. **Script** — a `.pcascript` file (JSON or a readable text DSL) runs step by step,
    with the same safety gate and audit log as everything else.
+5. **Gamepad** — the APK's Gamepad tab, the browser console, or `pad` script lines
+   drive a virtual Xbox 360 pad (ViGEm or vJoy). Existing Virtual Controller
+   `.vcd` profiles load unchanged: `pad profile examples/jumpig.vcd`.
+
+Need the full desktop, not a preview? Press **Full remote** and PC Auto starts
+AnyDesk, sets an unattended password and shows you the ID to connect to.
 
 ---
 
@@ -92,6 +98,10 @@ executes explicit commands (`open notepad`, `type hello`, `press ctrl+s`,
 * **Monitor** — the log shows every step, the task banner shows the current goal
   and state, and risky actions pop an approve/deny dialog.
 * **Stop / Pause / Take over** — always one tap away.
+* **Gamepad tab** — A/B/X/Y, LB/RB, Back/Start, hat and two analog sticks, plus
+  `.vcd` profile upload; it drives a virtual Xbox 360 pad on the PC.
+* **Full remote** — hands off to AnyDesk for a complete desktop session with
+  audio, clipboard and file transfer.
 
 ---
 
@@ -178,6 +188,8 @@ tag and attaches them to the release.
 
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — how the pieces fit, and how
   `tinytask.exe` / `VirtualController.exe` work
+* [`docs/REPLICA-NOTES.md`](docs/REPLICA-NOTES.md) — what AnyDesk, TinyTask and
+  Virtual Controller actually do, and the decoded `.vcd` profile format
 * [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — WebSocket/HTTP wire protocol
 * [`docs/SECURITY.md`](docs/SECURITY.md) — threat model, pairing, hardening
 * [`docs/ANDROID.md`](docs/ANDROID.md) — phone app notes and building
@@ -186,7 +198,7 @@ tag and attaches them to the release.
 
 Working prototype: the agent loop, streaming, safety gate, scripts, video
 planning, phone remote and both build pipelines are implemented and tested
-(39 unit/integration tests). Model quality depends on the vision model you plug
+(55 unit/integration tests). Model quality depends on the vision model you plug
 in; without one, use explicit commands and scripts.
 
 ## Licence
