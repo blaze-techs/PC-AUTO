@@ -361,29 +361,23 @@ def build_stream(runtime: Runtime) -> FrameStream:
                        quality=runtime.config.quality)
 
 
-def _quiet_proactor_noise(server: Any) -> None:
-    """Clients that close a keep-alive socket make the Proactor loop log a traceback."""
-    original = server.config.setup_event_loop
+def _quiet_event_loop_policy() -> None:
+    """Clients dropping keep-alive sockets make the Proactor loop log tracebacks."""
+    import asyncio
 
-    def setup() -> None:
-        original()
-        import asyncio
+    def handler(loop: Any, context: dict[str, Any]) -> None:
+        exc = context.get("exception")
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return
+        loop.default_exception_handler(context)
 
-        loop = asyncio.get_event_loop_policy().get_event_loop()
-        previous = loop.get_exception_handler()
+    class QuietPolicy(asyncio.DefaultEventLoopPolicy):
+        def new_event_loop(self) -> Any:
+            loop = super().new_event_loop()
+            loop.set_exception_handler(handler)
+            return loop
 
-        def handler(loop_: Any, context: dict[str, Any]) -> None:
-            exc = context.get("exception")
-            if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
-                return
-            if previous is not None:
-                previous(loop_, context)
-            else:
-                loop_.default_exception_handler(context)
-
-        loop.set_exception_handler(handler)
-
-    server.config.setup_event_loop = setup
+    asyncio.set_event_loop_policy(QuietPolicy())
 
 
 def serve(runtime: Runtime, block: bool = True) -> Any:
@@ -402,8 +396,8 @@ def serve(runtime: Runtime, block: bool = True) -> Any:
         ssl_certfile=runtime.config.tls_cert or None,
         ssl_keyfile=runtime.config.tls_key or None,
     )
+    _quiet_event_loop_policy()
     server = uvicorn.Server(config)
-    _quiet_proactor_noise(server)
     if block:
         server.run()
     else:
