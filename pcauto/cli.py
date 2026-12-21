@@ -128,12 +128,18 @@ def cmd_doctor(args) -> int:
 
     checks = []
     checks.append(("python", _sys.version.split()[0], True))
-    for module in ("fastapi", "uvicorn", "mss", "PIL", "numpy"):
+    for module in ("fastapi", "uvicorn", "mss", "PIL"):
         try:
             __import__(module)
             checks.append((module, "ok", True))
         except Exception as exc:
             checks.append((module, str(exc), False))
+    for module, label in (("vgamepad", "pad vigem"), ("pyvjoy", "pad vjoy")):
+        try:
+            __import__(module)
+            checks.append((label, "ok", True))
+        except Exception:
+            checks.append((label, "not installed (optional)", False))
     for tool in ("ffmpeg", "tesseract", "xdotool"):
         path = shutil.which(tool)
         checks.append((tool, path or "missing (optional)", bool(path)))
