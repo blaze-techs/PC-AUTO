@@ -35,6 +35,10 @@ replicas of the two small Windows helpers the original concept relies on:
 
 ---
 
+**Download 1.1.0:** [Windows bundle](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.1.0/PC-Auto-1.1.0-win-x64.zip) ·
+[Android APK](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.1.0/PC-Auto-1.1.0-android.apk) ·
+[release notes](https://github.com/blaze-techs/PC-AUTO/releases/tag/v1.1.0)
+
 ## What you get
 
 | Artifact | What it does |
