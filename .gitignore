@@ -26,3 +26,9 @@ android/app/build/
 
 # wine build cache
 build/wine/
+
+# credentials, never commit
+API KEYS.txt
+*API*KEYS*.txt
+.env
+.env.*

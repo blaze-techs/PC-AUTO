@@ -2,6 +2,12 @@
 
 **Control your Windows PC with your voice, a text prompt, a screen recording, or a script — from the PC itself or from your phone.**
 
+[**Download 1.0.0**](https://github.com/blaze-techs/PC-AUTO/releases/tag/v1.0.0) —
+[`PCAuto.exe`](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.0.0/PCAuto.exe) ·
+[`PC-Auto.apk`](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.0.0/PC-Auto.apk) ·
+[`VirtualController.exe`](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.0.0/VirtualController.exe) ·
+[`TinyTask.exe`](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.0.0/TinyTask.exe)
+
 PC Auto is an open, self-hosted implementation of the ideas behind
 [OpenAI's Skydive](https://openai.com/index/meet-skydive/): a computer-use agent
 that streams your desktop to a model, acts on it at speed, draws on top of your
