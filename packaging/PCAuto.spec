@@ -10,6 +10,7 @@ hidden = (
     + collect_submodules("fastapi")
     + collect_submodules("starlette")
     + collect_submodules("websockets")
+    + collect_submodules("segno")
     + ["pydantic.dataclasses", "PIL._tkinter_finder", "mss", "multipart",
        "python_multipart", "anyio._backends._asyncio"]
 )

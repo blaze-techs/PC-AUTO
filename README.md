@@ -42,7 +42,7 @@ replicas of the two small Windows helpers the original concept relies on:
 | `dist/windows/PCAuto.exe` | Desktop app: overlay HUD, agent, relay server, pairing code, browser console |
 | `dist/windows/VirtualController.exe` | Isolated input injection service: mouse, keyboard and virtual gamepad (JSON-lines socket, token auth) |
 | `dist/windows/TinyTask.exe` | Macro recorder/player for `.pcascript` files (`record`, `run`, `show`, `convert`) |
-| `dist/PC-Auto.apk` | Android remote: live screen preview, phone microphone, prompt box, file upload, task monitor |
+| `dist/android/PC-Auto.apk` | Android remote: live screen preview, phone microphone and camera, prompt box, file upload, power panel, task monitor |
 
 Five ways to drive the PC:
 
@@ -60,6 +60,52 @@ Five ways to drive the PC:
 
 Need the full desktop, not a preview? Press **Full remote** and PC Auto starts
 AnyDesk, sets an unattended password and shows you the ID to connect to.
+
+### Power control
+
+The PC can be driven even when nobody is sitting in front of it:
+
+| Action | Where | Notes |
+|---|---|---|
+| `sleep` / `hibernate` | console, phone Tools tab, browser | optional wake timer: `power sleep 300` wakes after 5 min |
+| `shutdown` / `restart` | console, phone, browser | a cancel window (`delay`, default 15-30 s) always applies |
+| `lock` / `logoff` | console, phone, browser | lock keeps the session, logoff ends it |
+| `wake` (Wake-on-LAN) | phone (works while the PC is off), console, browser | magic packet from the phone, no agent needed on the PC |
+| `cancel` | console, phone, browser | aborts a pending shutdown/restart |
+
+Everything that ends the session is classified `CONFIRM` by the safety guard, so
+the phone asks first and the HTTP API returns `428` unless `confirm` is sent.
+Wake-on-LAN needs BIOS/UEFI "Wake on PCIe/LAN" plus a NIC setting; `power` in
+the console prints the detected MAC addresses to put in your router or the app.
+
+### Phone as a camera
+
+The APK's **Camera** tab streams the phone camera to the PC over the same
+WebSocket. The PC republishes it, so any program that accepts a webcam URL sees
+the phone:
+
+* `http://<pc>:8765/api/camera/stream.mjpg` — MJPEG for OBS, VLC, Zoom (virtual
+  camera), browsers
+* `GET /api/camera/frame.jpg` — single frame
+* `GET /api/camera/snapshot.jpg` — writes a JPEG to the captures folder
+* `camera record` / `camera stop` in the console — saves a GIF clip of what the
+  phone saw
+
+### Updates, pushed to installed copies
+
+Both apps update themselves; nobody has to re-download by hand.
+
+* `PCAuto.exe` checks GitHub releases at startup (`--no-update-check` disables
+  it), logs a warning, and `update apply` in the console (or **Update this PC**
+  in the browser console) downloads the release, verifies its SHA-256 and swaps
+  the binary in place.
+* The APK checks the PC (`GET /api/update`) when it connects, offers
+  **This phone / The PC / Later**, downloads through `DownloadManager` and
+  opens the installer. The PC can also push a notice to every connected phone
+  (`POST /api/update/push`), which is how you reach users who never reopen the
+  update screen.
+* `scripts/make_release.py` builds `manifest.json` with version, notes, URLs
+  and SHA-256 for both artifacts — that file is what the checks read.
 
 ---
 
@@ -106,6 +152,11 @@ executes explicit commands (`open notepad`, `type hello`, `press ctrl+s`,
 * **Stop / Pause / Take over** — always one tap away.
 * **Gamepad tab** — A/B/X/Y, LB/RB, Back/Start, hat and two analog sticks, plus
   `.vcd` profile upload; it drives a virtual Xbox 360 pad on the PC.
+* **Camera tab** — send the phone camera to the PC as a webcam, flip front/back,
+  stop and restart without dropping the session.
+* **Tools tab** — power (sleep, hibernate, lock, log off, restart, shut down,
+  cancel, wake-on-LAN), find PCs on the network, check and apply updates for
+  both apps, and open the spacedesk or AnyDesk handoff.
 * **Full remote** — hands off to AnyDesk for a complete desktop session with
   audio, clipboard and file transfer.
 
@@ -169,6 +220,55 @@ Blocked outright: disk formatting, `rm -rf /`, registry wipes, shutdown,
 
 ---
 
+## Console commands
+
+`PCAuto.exe` opens an interactive console (also when double-clicked from
+Explorer). Type `help`:
+
+```
+pairing     code, qr, devices                 show / rotate pairing info
+status      info tasks log clear             what the PC and agent are doing
+power       sleep|hibernate|shutdown|restart|lock|logoff|cancel|wol|wake
+            power sleep 300                  sleep and wake again in 5 min
+            power wake aa:bb:cc:dd:ee:ff     magic packet to any PC
+camera      status|shot|record|stop          phone camera as a PC video source
+update      check|apply|apk|push             self-update the exe, push the apk
+pad         press a|release a|stick left 0.5 -1|reset|profile <file.vcd>
+remote      anydesk|spacedesk [start|stop|open]
+task        <prompt>                         run a task now
+script      <file.pcascript>                 run a script file
+guard       auto|confirm|strict|dry          change the safety mode
+stop        pause|resume|takeover            control the running task
+qr                                           print the pairing QR in the terminal
+quit        exit                             stop PC Auto
+```
+
+`--no-console` starts without it (useful for a service), `--console` forces it
+even when stdin is not a terminal.
+
+---
+
+## Artifacts
+
+```
+dist/
+  windows/    PCAuto.exe  VirtualController.exe  TinyTask.exe
+  android/    PC-Auto.apk
+  release/<version>/
+              manifest.json                  versions, URLs, SHA-256
+              PC-Auto-<version>-win-x64.zip   the three exes, zipped
+              PC-Auto-<version>-android.apk   phone app
+```
+
+`python scripts/make_release.py` fills `release/<version>/` from whatever is in
+`dist/windows` and `dist/android`, then:
+
+```bash
+gh release create v1.1.0 dist/release/1.1.0/* --title "PC Auto 1.1.0" --notes "..."
+```
+
+---
+
 ## Build from source
 
 ```bash
@@ -180,7 +280,7 @@ python -m pytest -q
 ./scripts/build_exe.sh                     # -> dist/windows/*.exe
 powershell -File scripts\build_exe.ps1     # native Windows
 
-# Android APK (SDK build-tools only, no Gradle, no network)
+# Android APK (SDK build-tools only, no Gradle, no network) -> dist/android/PC-Auto.apk
 export ANDROID_SDK_ROOT=$HOME/toolchain/sdk JAVA_HOME=$HOME/toolchain/jdk17
 ./scripts/build_apk.sh                     # -> dist/PC-Auto.apk
 ```

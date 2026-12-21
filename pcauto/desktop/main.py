@@ -44,6 +44,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--guard", choices=["auto", "confirm", "strict", "dry"], default=None,
                         help="safety mode: auto approves, confirm asks, strict asks for everything")
     parser.add_argument("--headless", action="store_true", help="no overlay window")
+    parser.add_argument("--console", dest="console", action="store_true", default=None,
+                        help="interactive console (default when a terminal is attached)")
+    parser.add_argument("--no-console", dest="console", action="store_false",
+                        help="never read commands from stdin")
     parser.add_argument("--no-server", action="store_true", help="run only local tasks, no network")
     parser.add_argument("--dry-run", action="store_true", help="do not touch the real mouse/keyboard")
     parser.add_argument("--prompt", default=None, help="run a task immediately")
@@ -53,6 +57,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model", default=None, help="vision model name (OpenAI compatible)")
     parser.add_argument("--base-url", default=None, help="LLM base URL, e.g. http://localhost:11434/v1")
     parser.add_argument("--code", default=None, help="fixed pairing code")
+    parser.add_argument("--no-update-check", dest="update_check", action="store_false",
+                        help="skip the startup update check")
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument("--version", action="version", version=f"PC Auto {__version__}")
     return parser.parse_args(argv)
@@ -114,6 +120,28 @@ def build_runtime(args: argparse.Namespace) -> tuple[Runtime, object, object]:
     return runtime, stream, hud
 
 
+def start_update_check(runtime) -> None:
+    """Look for a newer build in the background and tell the user about it."""
+
+    def worker() -> None:
+        from pcauto.core import update as update_mod
+
+        result = update_mod.check()
+        if not result.get("ok"):
+            log.debug("update check failed: %s", result.get("error"))
+            return
+        if not result.get("update_available"):
+            return
+
+        log.warning("PC Auto %s is available (you have %s) - 'update apply' in the console "
+                    "or Update in the app", result.get("latest"), result.get("current"))
+        runtime.hub.emit({"t": "log", "level": "warn",
+                          "text": f"update available: {result.get('latest')} "
+                                  f"(running {result.get('current')})"})
+
+    threading.Thread(target=worker, name="pcauto-update", daemon=True).start()
+
+
 def banner(config: Config, hub: Hub) -> str:
     info = hub.pair_info()
     addresses = info["addresses"]
@@ -172,6 +200,16 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(sig, shutdown)
         except Exception:
             pass
+
+    if args.update_check:
+        start_update_check(runtime)
+
+    want_console = args.console if args.console is not None else sys.stdin.isatty()
+    if want_console:
+        from pcauto.desktop.console import Console
+
+        Console(runtime, stream, on_quit=shutdown).start()
+        print("  Type 'help' for the console commands.\n", flush=True)
 
     try:
         if isinstance(hud, Hud):

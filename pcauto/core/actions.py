@@ -32,6 +32,8 @@ SCHEMA: dict[str, set[str]] = {
     "pad_trigger": {"trigger", "value"},
     "pad_profile": {"path", "text", "action"},
     "pad_reset": set(),
+    "power": {"name", "delay", "mac"},
+    "camera": {"action", "path"},
     "finish": {"summary"},
 }
 
@@ -73,6 +75,13 @@ ALIASES = {
     "pad_load_profile": "pad_profile",
     "gamepad_profile": "pad_profile",
     "pad_clear": "pad_reset",
+    "power_control": "power",
+    "shutdown": "power",
+    "restart": "power",
+    "sleep_pc": "power",
+    "wake_on_lan": "power",
+    "camera_shot": "camera",
+    "webcam": "camera",
 }
 
 _NUMERIC = {"x", "y", "to_x", "to_y", "dx", "dy", "clicks", "seconds", "duration", "interval", "timeout"}
@@ -110,6 +119,8 @@ class Action:
             data.setdefault("button", "right")
         elif original == "middle_click":
             data.setdefault("button", "middle")
+        elif type_ == "power" and original in {"shutdown", "restart", "wake_on_lan"} and "name" not in data:
+            data["name"] = {"wake_on_lan": "wake"}.get(original, original)
 
         if type_ not in SCHEMA:
             raise ValueError(f"unknown action type: {type_!r}")
@@ -164,6 +175,13 @@ class Action:
                 raise ValueError("pad_trigger.trigger must be 'lt' or 'rt'")
         if self.type == "pad_profile" and not (p.get("path") or p.get("text") or p.get("action") == "clear"):
             raise ValueError("pad_profile requires a path, inline text or action='clear'")
+        if self.type == "power":
+            name = str(p.get("name", "")).lower()
+            if name not in {"sleep", "hibernate", "shutdown", "restart", "lock", "logoff", "cancel",
+                            "wake", "wol", "wake_timer"}:
+                raise ValueError(f"unknown power action {name!r}")
+        if self.type == "camera" and str(p.get("action", "snapshot")) not in {"snapshot", "record", "stop"}:
+            raise ValueError("camera action must be snapshot, record or stop")
 
     # ------------------------------------------------------------- accessors
     @property
@@ -216,6 +234,10 @@ class Action:
             return f"pad profile {p.get('path') or p.get('action') or 'inline'}"
         if t == "pad_reset":
             return "pad reset"
+        if t == "power":
+            return f"power {p.get('name')}"
+        if t == "camera":
+            return f"camera {p.get('action', 'snapshot')}"
         if t == "finish":
             return f"finish: {p.get('summary', '')}"
         return t
@@ -258,6 +280,10 @@ def _coerce(params: dict[str, Any], type_: str) -> dict[str, Any]:
         out.setdefault("stick", "left")
         out["x"] = float(out.get("x", 0))
         out["y"] = float(out.get("y", 0))
+    if type_ == "power":
+        out["name"] = str(out.get("name", "sleep")).lower()
+    if type_ == "camera":
+        out.setdefault("action", "snapshot")
     if type_ == "pad_trigger":
         out.setdefault("trigger", "lt")
         out["value"] = float(out.get("value", 1))
@@ -346,6 +372,10 @@ def parse_line(line: str) -> Action:
         return Action.from_dict({"type": "finish", "summary": unquote(rest) or "done"})
     if cmd in {"pad", "gamepad"}:
         return _parse_pad(rest)
+    if cmd in {"power", "pc"}:
+        return _parse_power(rest)
+    if cmd in {"camera", "webcam"}:
+        return _parse_camera(rest)
     raise ValueError(f"unknown script command: {cmd!r}")
 
 
@@ -381,6 +411,30 @@ def _parse_pad(rest: str) -> Action:
     if sub == "reset":
         return Action.from_dict({"type": "pad_reset"})
     raise ValueError(f"unknown pad sub-command: {sub!r}")
+
+
+def _parse_power(rest: str) -> Action:
+    """``power sleep``, ``power shutdown 60``, ``power wake aa:bb:cc:dd:ee:ff``."""
+    parts = rest.split()
+    if not parts:
+        raise ValueError("power needs an action: sleep, hibernate, shutdown, restart, lock, logoff, cancel, wake")
+    name = parts[0].lower()
+    params: dict[str, Any] = {"type": "power", "name": name}
+    if name in {"wake", "wol"}:
+        if len(parts) > 1:
+            params["mac"] = parts[1]
+    elif len(parts) > 1 and parts[1].isdigit():
+        params["delay"] = int(parts[1])
+    return Action.from_dict(params)
+
+
+def _parse_camera(rest: str) -> Action:
+    """``camera shot``, ``camera record``, ``camera stop``."""
+    sub = (rest.strip().split() or ["shot"])[0].lower()
+    action = {"shot": "snapshot", "snapshot": "snapshot", "record": "record", "stop": "stop"}.get(sub)
+    if action is None:
+        raise ValueError(f"unknown camera sub-command: {sub!r}")
+    return Action.from_dict({"type": "camera", "action": action})
 
 
 def unquote(value: str) -> str:

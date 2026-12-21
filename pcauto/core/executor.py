@@ -35,6 +35,8 @@ class Executor:
         self.speed = max(0.1, speed)
         self.respect_user_input = respect_user_input
         self._gamepad = gamepad
+        self._camera = None
+        self.camera_dir = None
         self._lock = threading.Lock()
         self.cancelled = threading.Event()
         self.paused = threading.Event()
@@ -184,10 +186,45 @@ class Executor:
         if t == "pad_reset":
             return self.pad.reset()
 
+        if t == "power":
+            from pcauto.core import power as power_mod
+
+            name = str(p.get("name", "sleep")).lower()
+            if name in {"wake", "wol"}:
+                mac = str(p.get("mac", "") or (power_mod.status().macs or [""])[0])
+                return power_mod.wake(mac)
+            return power_mod.run(name, int(p.get("delay", 0) or 0))
+
+        if t == "camera":
+            action = str(p.get("action", "snapshot")).lower()
+            camera = self.camera
+            if camera is None:
+                raise ActionError("no phone camera is connected")
+            if action == "snapshot":
+                return f"camera snapshot {camera.save_snapshot()}"
+            if action == "record":
+                camera.start_recording()
+                return "camera recording"
+            return f"camera clip {camera.stop_recording(self._camera_clip_path())}"
+
         if t == "finish":
             return f"finished: {p.get('summary', '')}"
 
         raise ActionError(f"unsupported action {t}")
+
+    def _camera_clip_path(self):
+        import pathlib
+        import time
+
+        return pathlib.Path(self.camera_dir or pathlib.Path.cwd()) / f"camera-clip-{int(time.time())}.gif"
+
+    @property
+    def camera(self):
+        return getattr(self, "_camera", None)
+
+    @camera.setter
+    def camera(self, value) -> None:
+        self._camera = value
 
     @property
     def pad(self):

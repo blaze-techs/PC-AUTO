@@ -10,4 +10,5 @@ websockets>=11,<15
 python-multipart>=0.0.6
 mss>=9.0
 pillow>=10.0
+segno>=1.5
 pyinstaller>=6.3

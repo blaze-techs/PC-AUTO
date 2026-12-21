@@ -11,23 +11,27 @@ Windows executables and one APK.
 ## Layout
 
 ```
-pcauto/core/     actions, capture, executor, safety, gamepad, agent, llm, asr, video, script, hud
-pcauto/server/   FastAPI app, connection hub, browser console
-pcauto/desktop/  main.py (PCAuto), vcontroller.py, tinytask.py
-pcauto/remote/   anydesk.py (full remote desktop handoff)
+pcauto/core/     actions, capture, executor, safety, gamepad, agent, llm, asr, video, script,
+                 hud, power, camera, update, qr
+pcauto/server/   FastAPI app, connection hub, browser console, discovery (UDP beacon)
+pcauto/desktop/  main.py (PCAuto), console.py (interactive REPL), vcontroller.py, tinytask.py
+pcauto/remote/   anydesk.py, spacedesk.py (full remote desktop handoffs)
 pcauto/cli.py    `pcauto` command line (serve/prompt/script/doctor/pair/devices)
-android/         plain Java app, no Gradle (Screen tab + Gamepad tab)
+android/         plain Java app, no Gradle (Screen, Gamepad, Camera, Tools tabs)
 examples/        gamepad.pcascript, jumpig.vcd (a real Virtual Controller profile)
 packaging/       PyInstaller specs + requirements-win.txt
-scripts/         build_apk.sh (aapt2 only), build_exe.sh (Wine), build_exe.ps1
+scripts/         build_apk.sh (aapt2 only), build_exe.sh (Wine), build_exe.ps1,
+                 make_release.py (zip + manifest.json + sha256)
 docs/            ARCHITECTURE, PROTOCOL, SECURITY, ANDROID, REPLICA-NOTES
-tests/           pytest, 55 tests, no real input injection
+tests/           pytest, 97 tests, no real input injection
+dist/            windows/ (three exes), android/ (APK), release/<ver>/ (manifest + zip)
 ```
 
 ## Commands
 
 ```bash
 python -m pytest -q                    # tests (Linux, no GUI needed)
+python scripts/make_release.py         # dist/release/<version>/ + manifest.json
 python -m pcauto.cli serve --dry-run   # local server, nothing executed
 python -m pcauto.cli doctor            # environment report
 ./scripts/build_apk.sh                 # needs ANDROID_SDK_ROOT + JAVA_HOME
@@ -68,6 +72,22 @@ python -m pcauto.cli doctor            # environment report
   (2=up, 3=down, 4=left, 5=right) and repeat each key with a release binding
   (`0xF4`+); import dedupes them.
 
+## 1.1 additions
+
+* Power: `pcauto/core/power.py` (sleep/hibernate/shutdown/restart/lock/logoff,
+  cancel, Wake-on-LAN magic packets, wake timers). Destructive actions are
+  `CONFIRM` in the guard; `/api/power` returns **428** without `confirm`.
+  WS message `power` does the same check.
+* Phone camera: the APK streams base64 JPEG (`{"t":"camera"}`) → `PhoneCamera`
+  in `pcauto/core/camera.py` → MJPEG at `/api/camera/stream.mjpg`.
+* Updates: `pcauto/core/update.py` reads
+  `https://github.com/<repo>/releases/latest/download/manifest.json` first (no
+  API rate limit) and falls back to the releases API. `make_release.py` writes
+  that manifest, so releases must always be cut through it.
+* Console: `PCAuto.exe` runs a REPL on stdin when it is a TTY (`--no-console`
+  disables, `--console` forces).
+* Discovery: UDP 8766, magic `PCAUTO1`; the APK's **Find PCs** scans for it.
+
 ## Status / next steps
 
 * Working: agent loop, offline planner, safety gate, scripts, video planning,
@@ -75,4 +95,6 @@ python -m pcauto.cli doctor            # environment report
   AnyDesk handoff, both build pipelines.
 * Not done: on-device ASR (uses PC-side faster-whisper or OpenAI API), WebRTC
   transport (JPEG-over-WebSocket today), code-signed installers, Play Store
-  packaging.
+  packaging. spacedesk is detected/launched but its driver is not bundled
+  (licence); RemoteMouse's QR/tray/input ideas are replicated natively instead
+  of shipping their binary.

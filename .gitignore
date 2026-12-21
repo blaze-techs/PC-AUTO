@@ -27,6 +27,11 @@ android/app/build/
 # wine build cache
 build/wine/
 
+# third-party reference binaries (not ours to redistribute)
+reference/*.exe
+reference/*.zip
+reference/*.dll
+
 # credentials, never commit
 API KEYS.txt
 *API*KEYS*.txt

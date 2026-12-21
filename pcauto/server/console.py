@@ -69,10 +69,51 @@ small{color:#8b949e}
         <button class="primary">Load profile</button></form>
       <p id="paderr" class="error"></p>
     </details>
+    <details id="powersection" open>
+      <summary>Power</summary>
+      <div class="row">
+        <button data-power="sleep" data-confirm="1">Sleep</button>
+        <button data-power="hibernate" data-confirm="1">Hibernate</button>
+        <button data-power="lock">Lock</button>
+        <button data-power="logoff" data-confirm="1">Log off</button>
+      </div>
+      <div class="row">
+        <button data-power="restart" data-confirm="1" data-delay="30">Restart (30s)</button>
+        <button data-power="shutdown" data-confirm="1" data-delay="30" class="danger">Shut down (30s)</button>
+        <button data-power="cancel">Cancel</button>
+      </div>
+      <p id="powerinfo"><small>checking...</small></p>
+      <form id="wakeform"><input id="wakemac" placeholder="MAC to wake (aa:bb:cc:dd:ee:ff)">
+        <button>Wake on LAN</button></form>
+    </details>
+    <details id="camerasection">
+      <summary>Phone camera (video source)</summary>
+      <img id="camshot" alt="phone camera" style="width:100%;border-radius:6px;background:#0d1117">
+      <p id="caminfo"><small>no frames yet</small></p>
+      <p><small>MJPEG URL for OBS/VLC/Zoom:</small><br>
+        <code id="camurl" style="font-size:11px;word-break:break-all"></code></p>
+      <button id="btnCamShot">Snapshot to disk</button>
+    </details>
+    <details id="updatesection">
+      <summary>Updates</summary>
+      <p id="updateinfo"><small>checking...</small></p>
+      <div class="row"><button id="btnUpdateCheck">Check</button>
+        <button id="btnUpdateApply" class="primary">Update this PC</button>
+        <button id="btnUpdatePush">Push to phones</button></div>
+    </details>
+    <details id="qrsection">
+      <summary>Pair a phone (QR)</summary>
+      <img id="qr" alt="pairing QR" style="width:220px;image-rendering:pixelated;background:#fff;padding:6px;border-radius:6px">
+      <p id="qrinfo"><small></small></p>
+    </details>
     <details id="remotesection">
-      <summary>Full remote desktop (AnyDesk)</summary>
+      <summary>Full remote desktop (AnyDesk / spacedesk)</summary>
       <p id="anydeskinfo"><small>checking...</small></p>
       <button id="btnAnyDesk">Start AnyDesk</button>
+      <p id="spacedeskinfo"><small>checking...</small></p>
+      <div class="row"><button data-spacedesk="start">Start</button>
+        <button data-spacedesk="stop">Stop</button>
+        <button data-spacedesk="open">Open console</button></div>
     </details>
   </aside>
 </main>
@@ -187,7 +228,94 @@ $('btnAnyDesk').onclick = async () => {
   $('anydeskinfo').innerHTML = `<small>ID <b>${d.id}</b> - password <b>${d.password || '-'}</b></small>`;
   log('AnyDesk ready: ' + d.id, 'info');
 };
+async function refreshPower(){
+  const res = await fetch('/api/power', {headers:{'Authorization':'Bearer ' + token}});
+  if (!res.ok) return;
+  const d = await res.json();
+  $('powerinfo').innerHTML = `<small>MAC ${d.wol_mac || 'unknown'} &middot; wake timers ${d.wake_timers}
+    &middot; up ${Math.round(d.uptime_seconds/60)} min</small>`;
+  if (d.wol_mac && !$('wakemac').value) $('wakemac').value = d.wol_mac;
+}
+async function doPower(action, opts){
+  if (opts.confirm && !confirm(`${action} the PC?`)) return;
+  const res = await fetch('/api/power', {method:'POST', headers:{'Content-Type':'application/json',
+    'Authorization':'Bearer ' + token},
+    body: JSON.stringify({action, confirm: !!opts.confirm, delay: Number(opts.delay||0)})});
+  const d = await res.json();
+  log(`power ${action}: ${d.result || d.detail || 'sent'}`, res.ok ? 'warn' : 'error');
+  refreshPower();
+}
+document.querySelectorAll('[data-power]').forEach((btn) => {
+  btn.onclick = () => doPower(btn.dataset.power, {confirm: btn.dataset.confirm, delay: btn.dataset.delay});
+});
+$('wakeform').onsubmit = async (e) => {
+  e.preventDefault();
+  await doPower('wol', {});
+};
+async function refreshCamera(){
+  const res = await fetch('/api/camera/status', {headers:{'Authorization':'Bearer ' + token}});
+  if (!res.ok) return;
+  const d = await res.json();
+  $('caminfo').innerHTML = d.has_frame
+    ? `<small>${d.width}x${d.height} &middot; ${d.fps} fps &middot; ${d.frames} frames &middot; ${d.age_seconds}s ago</small>`
+    : `<small>no frames yet - open the Camera tab on the phone</small>`;
+  $('camurl').textContent = `${location.origin}/api/camera/stream.mjpg?token=${token.slice(0,8)}...`;
+  if (d.has_frame) $('camshot').src = `/api/camera/frame.jpg?token=${encodeURIComponent(token)}&t=${Date.now()}`;
+}
+$('btnCamShot').onclick = async () => {
+  const res = await fetch('/api/camera/snapshot.jpg', {headers:{'Authorization':'Bearer ' + token}});
+  const d = await res.json();
+  log(res.ok ? 'camera snapshot: ' + d.path : (d.detail || 'failed'), res.ok ? 'info' : 'error');
+};
+async function refreshUpdate(){
+  const res = await fetch('/api/update', {headers:{'Authorization':'Bearer ' + token}});
+  const d = await res.json();
+  $('updateinfo').innerHTML = d.ok
+    ? `<small>this PC ${d.current} &middot; latest ${d.latest || '?'}
+       ${d.update_available ? '&middot; <b>update available</b>' : '&middot; up to date'}</small>`
+    : `<small>check failed: ${d.error || 'offline'}</small>`;
+}
+$('btnUpdateCheck').onclick = refreshUpdate;
+$('btnUpdateApply').onclick = async () => {
+  if (!confirm('Download the newest build and restart PC Auto?')) return;
+  const res = await fetch('/api/update/apply', {method:'POST', headers:{'Content-Type':'application/json',
+    'Authorization':'Bearer ' + token}, body: JSON.stringify({confirm:true})});
+  const d = await res.json();
+  log(res.ok ? (d.result || `updated to ${d.latest}`) : (d.detail || 'update failed'),
+      res.ok ? 'info' : 'error');
+};
+$('btnUpdatePush').onclick = async () => {
+  const res = await fetch('/api/update/push', {method:'POST', headers:{'Content-Type':'application/json',
+    'Authorization':'Bearer ' + token}, body: '{}'});
+  const d = await res.json();
+  log(res.ok ? `update notice sent to ${d.pushed} phone(s)` : (d.detail || 'push failed'),
+      res.ok ? 'info' : 'error');
+};
+async function refreshSpacedesk(){
+  const res = await fetch('/api/remote/spacedesk', {headers:{'Authorization':'Bearer ' + token}});
+  if (!res.ok) return;
+  const d = await res.json();
+  $('spacedeskinfo').innerHTML = `<small>${d.installed
+    ? `installed &middot; service ${d.service}${d.version ? ' &middot; v' + d.version : ''}`
+    : d.hint}</small>`;
+}
+document.querySelectorAll('[data-spacedesk]').forEach((btn) => {
+  btn.onclick = async () => {
+    const res = await fetch('/api/remote/spacedesk', {method:'POST', headers:{'Content-Type':'application/json',
+      'Authorization':'Bearer ' + token}, body: JSON.stringify({action: btn.dataset.spacedesk})});
+    const d = await res.json();
+    log(`spacedesk ${btn.dataset.spacedesk}: ${d.result || d.error || 'ok'}`, res.ok ? 'info' : 'error');
+    refreshSpacedesk();
+  };
+});
+$('qr').src = '/api/qr.png?scale=6';
+$('qrinfo').innerHTML = '<small>scan with the PC Auto app</small>';
 refreshAnyDesk();
+refreshSpacedesk();
+refreshPower();
+refreshCamera();
+refreshUpdate();
+setInterval(() => { if (token) { refreshCamera(); refreshPower(); } }, 5000);
 if (token) connect();
 </script></body></html>
 """

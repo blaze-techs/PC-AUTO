@@ -10,6 +10,15 @@ Routes
 ``GET  /api/state``           agent snapshot
 ``POST /api/command``         one-shot prompt (automation friendly)
 ``GET  /api/screenshot.jpg``  single frame
+``GET  /api/power``           MACs, wake timers, supported power actions
+``POST /api/power``           sleep / hibernate / shutdown / restart / lock / wake
+``GET  /api/camera/*``        phone camera as a still, an MJPEG stream or status
+``GET  /api/qr.png``          pairing QR code
+``GET  /api/discover``        LAN beacon information
+``GET  /api/update``          is a newer exe/apk published?
+``POST /api/update/apply``    install it on this PC
+``POST /api/update/push``     tell connected phones about a newer apk
+``GET  /api/remote/spacedesk``  second-screen driver status
 ``WS   /ws/remote``           phone / browser: frames in, commands out
 ``WS   /ws/desktop``          reserved for a detached desktop agent
 """
@@ -34,12 +43,17 @@ from pcauto import __version__
 from pcauto.config import Config
 from pcauto.core.actions import Action, parse_actions
 from pcauto.core.asr import StreamingTranscriber, Transcriber
+from pcauto.core import power as power_mod
+from pcauto.core import qr as qr_mod
+from pcauto.core import update as update_mod
+from pcauto.core.camera import BOUNDARY, PhoneCamera
 from pcauto.core.capture import FrameStream, ScreenCapture, encode_jpeg
 from pcauto.core.gamepad import PadProfile
 from pcauto.core.script import load as load_script
 from pcauto.core.video import video_to_plan
-from pcauto.protocol import (C_ANNOTATE, C_AUDIO, C_CONTROL, C_PING, C_PROMPT, C_TAP, C_UPLOAD,
-                             C_VOICE_TEXT, E_ERROR, E_LOG, E_PONG, E_STATE, encode_frame, msg)
+from pcauto.protocol import (C_ANNOTATE, C_AUDIO, C_CAMERA, C_CONTROL, C_PING, C_POWER, C_PROMPT,
+                             C_TAP, C_UPLOAD, C_VOICE_TEXT, E_ERROR, E_LOG, E_PONG, E_STATE,
+                             E_UPDATE, encode_frame, msg)
 from pcauto.server.console import CONSOLE_HTML
 from pcauto.server.hub import Hub, PairingError
 
@@ -64,6 +78,11 @@ class Runtime:
             base_url=(config.llm_base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"),
         )
         self.uploads: dict[str, dict] = {}
+        self.camera = PhoneCamera(save_dir=config.uploads / "camera")
+        executor.camera = self.camera
+        executor.camera_dir = config.uploads / "camera"
+        self.beacon = None
+        self.update_cache = config.uploads / "updates"
 
     def submit_prompt(self, text: str, mode: str = "auto", source: str = "prompt") -> dict:
         text = (text or "").strip()
@@ -113,7 +132,18 @@ def create_app(runtime: Runtime) -> FastAPI:
     async def lifespan(_app: FastAPI):
         hub.attach_loop(asyncio.get_running_loop())
         log.info("PC Auto %s listening on %s:%s", __version__, config.host, config.port)
+        try:
+            from pcauto.server.discovery import Beacon
+
+            runtime.beacon = Beacon({"device": config.device_name, "device_id": config.device_id,
+                                     "port": config.port, "version": __version__,
+                                     "tls": bool(config.tls_cert)})
+            runtime.beacon.start()
+        except Exception as exc:
+            log.debug("discovery beacon unavailable: %s", exc)
         yield
+        if runtime.beacon:
+            runtime.beacon.stop()
         if runtime.stream:
             runtime.stream.stop()
 
@@ -146,6 +176,9 @@ def create_app(runtime: Runtime) -> FastAPI:
         data["stats"] = hub.stats()
         data["gamepad"] = {"backend": runtime.executor.pad.backend_name}
         data["anydesk"] = {"installed": anydesk.find_anydesk() is not None}
+        data["power"] = {"wol_mac": (power_mod.status().macs or [""])[0]}
+        data["camera"] = runtime.camera.status.to_dict()
+        data["features"] = ["power", "camera", "update", "qr", "discovery", "spacedesk"]
         return data
 
     @app.post("/api/pair")
@@ -174,6 +207,168 @@ def create_app(runtime: Runtime) -> FastAPI:
     async def control(payload: dict, _token: str = Depends(require_token)) -> dict:
         action = str(payload.get("action", ""))
         return await _apply_control(action)
+
+
+    # ------------------------------------------------------------------- power
+    @app.get("/api/power")
+    async def power_status(_token: str = Depends(require_token)) -> dict:
+        return power_mod.status().to_dict()
+
+    @app.post("/api/power")
+    async def power_action(payload: dict, _token: str = Depends(require_token)) -> dict:
+        """Sleep, hibernate, shut down, restart, lock, log off - or wake another PC.
+
+        Anything that ends the session must be confirmed explicitly: the phone
+        sends ``{"action": "sleep", "confirm": true}`` after its own dialog, so a
+        stray tap in a pocket cannot power the machine down.
+        """
+        action = str(payload.get("action", "")).lower().strip()
+        confirm = bool(payload.get("confirm"))
+        delay = int(payload.get("delay", 0) or 0)
+
+        if action in {"wol", "wake"}:
+            mac = str(payload.get("mac", "") or "")
+            if not mac:
+                mac = (power_mod.status().macs or [""])[0]
+            try:
+                return {"ok": True, "result": power_mod.wake(mac, str(payload.get("broadcast", "255.255.255.255")),
+                                                             int(payload.get("port", 9) or 9))}
+            except Exception as exc:
+                raise HTTPException(400, str(exc)) from exc
+
+        if action in {"wake_timer", "wake_at"}:
+            try:
+                result = (power_mod.arm_wake_at(str(payload.get("at", "")))
+                          if action == "wake_at"
+                          else power_mod.arm_wake_timer(float(payload.get("seconds", 0))))
+            except Exception as exc:
+                raise HTTPException(400, str(exc)) from exc
+            return {"ok": True, "result": result, "status": power_mod.status().to_dict()}
+
+        destructive = action in {"shutdown", "restart", "logoff", "sleep", "hibernate"}
+        if destructive and config.guard_mode != "auto" and not confirm:
+            raise HTTPException(428, f"{action} needs confirm=true (send it after the user agrees)")
+        if destructive and action in {"shutdown", "restart"} and delay <= 0:
+            delay = int(payload.get("delay", 15) or 15)   # keep a cancel window
+        try:
+            result = await asyncio.to_thread(power_mod.run, action, delay)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        hub.emit({"t": "log", "level": "warn", "text": f"power: {action} -> {result}"})
+        return {"ok": True, "action": action, "result": result,
+                "status": power_mod.status().to_dict()}
+
+    # ------------------------------------------------------------------ camera
+    @app.get("/api/camera/status")
+    async def camera_status(_token: str = Depends(require_token)) -> dict:
+        return runtime.camera.status.to_dict()
+
+    @app.get("/api/camera/frame.jpg")
+    async def camera_frame(_token: str = Depends(require_token)) -> Response:
+        frame = runtime.camera.latest()
+        if not frame:
+            raise HTTPException(404, "no camera frame yet - open the Camera tab on the phone")
+        return Response(content=frame, media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/camera/frame")
+    async def camera_push(payload: dict, _token: str = Depends(require_token)) -> dict:
+        """Fallback upload path for clients that cannot use the websocket."""
+        import base64
+
+        raw = str(payload.get("data", ""))
+        if "," in raw[:64]:
+            raw = raw.split(",", 1)[1]
+        try:
+            runtime.camera.push(base64.b64decode(raw), int(payload.get("w", 0) or 0),
+                                int(payload.get("h", 0) or 0), source=str(payload.get("source", "phone")))
+        except Exception as exc:
+            raise HTTPException(400, f"bad frame: {exc}") from exc
+        return {"ok": True, "status": runtime.camera.status.to_dict()}
+
+    @app.get("/api/camera/snapshot.jpg")
+    async def camera_snapshot(_token: str = Depends(require_token)) -> dict:
+        try:
+            path = await asyncio.to_thread(runtime.camera.save_snapshot)
+        except Exception as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"ok": True, "path": path}
+
+    @app.get("/api/camera/stream.mjpg")
+    async def camera_stream(token: str = Query(default="")) -> Response:
+        """MJPEG for OBS/VLC/browsers. Token via query string, as players expect."""
+        if not hub.auth(token):
+            raise HTTPException(401, "invalid or missing token")
+        from starlette.responses import StreamingResponse
+
+        return StreamingResponse(runtime.camera.mjpeg_chunks(),
+                                 media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
+                                 headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    # -------------------------------------------------------------- pairing QR
+    @app.get("/api/qr.png")
+    async def qr_png(scale: int = Query(default=6, ge=1, le=20)) -> Response:
+        """QR code for the phone: contains the console URL and the pairing code."""
+        info = hub.pair_info()
+        addresses = info["addresses"] or ["127.0.0.1"]
+        scheme = "https" if info["tls"] else "http"
+        url = qr_mod.pair_url(scheme, addresses[0], config.port, code=info["code"])
+        if not qr_mod.available():
+            raise HTTPException(501, "QR support needs the 'segno' package")
+        return Response(content=qr_mod.png(url, scale=scale), media_type="image/png",
+                        headers={"Cache-Control": "no-store", "X-Pair-Url": url})
+
+    @app.get("/api/discover")
+    async def discover_info(_token: str = Depends(require_token)) -> dict:
+        return {"beacon": bool(runtime.beacon), "port": 8766, "magic": "PCAUTO1",
+                "device_id": config.device_id, "device": config.device_name,
+                "version": __version__}
+
+    # ------------------------------------------------------------------ update
+    @app.get("/api/update")
+    async def update_check(_token: str = Depends(require_token)) -> dict:
+        return await asyncio.to_thread(update_mod.check)
+
+    @app.post("/api/update/apply")
+    async def update_apply(payload: dict, _token: str = Depends(require_token)) -> dict:
+        """Replace this PCAuto.exe with the newest release and restart into it."""
+        relaunch = bool(payload.get("relaunch", True))
+        if not bool(payload.get("confirm")):
+            raise HTTPException(428, "apply needs confirm=true")
+        return await asyncio.to_thread(update_mod.apply, update_mod.DEFAULT_REPO, relaunch)
+
+    @app.get("/api/update/apk")
+    async def update_apk(_token: str = Depends(require_token)) -> Response:
+        """Serve the newest APK so the phone can install it."""
+        manifest = await asyncio.to_thread(update_mod.fetch_manifest)
+        path = await asyncio.to_thread(update_mod.fetch_apk, manifest, runtime.update_cache)
+        return Response(content=path.read_bytes(), media_type="application/vnd.android.package-archive",
+                        headers={"Content-Disposition": f'attachment; filename="{path.name}"'})
+
+    @app.post("/api/update/push")
+    async def update_push(payload: dict, _token: str = Depends(require_token)) -> dict:
+        """Tell every connected phone that a newer APK is published."""
+        check = await asyncio.to_thread(update_mod.check)
+        if not check.get("ok"):
+            raise HTTPException(502, check.get("error", "update check failed"))
+        message = msg(E_UPDATE, version=check.get("latest", ""), current=check.get("current", ""),
+                      url="/api/update/apk", notes=check.get("notes", ""),
+                      update_available=check.get("update_available", False))
+        hub.emit(message)
+        return {"ok": True, "pushed": len(hub.remotes), **check}
+
+    # --------------------------------------------------------------- spacedesk
+    @app.get("/api/remote/spacedesk")
+    async def spacedesk_status(_token: str = Depends(require_token)) -> dict:
+        from pcauto.remote import spacedesk
+
+        return spacedesk.status().to_dict()
+
+    @app.post("/api/remote/spacedesk")
+    async def spacedesk_control(payload: dict, _token: str = Depends(require_token)) -> dict:
+        from pcauto.remote import spacedesk
+
+        return await asyncio.to_thread(spacedesk.control, str(payload.get("action", "status")))
 
     # ---------------------------------------------------------------- gamepad
     @app.get("/api/gamepad")
@@ -389,6 +584,30 @@ def create_app(runtime: Runtime) -> FastAPI:
                 x, y = int(data.get("x", 0)), int(data.get("y", 0))
                 await asyncio.to_thread(runtime.executor.execute, Action.make("click", x=x, y=y))
                 hub.emit(msg(E_LOG, level="debug", text=f"remote tap at {x},{y}"))
+            elif kind == C_CAMERA:
+                import base64
+
+                raw = str(data.get("data", ""))
+                if "," in raw[:64]:
+                    raw = raw.split(",", 1)[1]
+                try:
+                    runtime.camera.push(base64.b64decode(raw), int(data.get("w", 0) or 0),
+                                        int(data.get("h", 0) or 0),
+                                        source=str(data.get("source", "phone")))
+                except Exception as exc:
+                    log.debug("camera frame rejected: %s", exc)
+            elif kind == C_POWER:
+                action = str(data.get("action", "")).lower()
+                confirm = bool(data.get("confirm"))
+                if action in {"shutdown", "restart", "logoff", "sleep", "hibernate"} and \
+                        config.guard_mode != "auto" and not confirm:
+                    await websocket.send_text(json.dumps(msg(
+                        E_ERROR, text=f"{action} needs confirmation from the app")))
+                else:
+                    result = await asyncio.to_thread(power_mod.run, action,
+                                                     int(data.get("delay", 0) or 0))
+                    await websocket.send_text(json.dumps(msg(E_LOG, level="warn",
+                                                             text=f"power: {action} -> {result}")))
             elif kind == C_PING:
                 await websocket.send_text(json.dumps(msg(E_PONG, echo=data.get("ts"))))
             else:

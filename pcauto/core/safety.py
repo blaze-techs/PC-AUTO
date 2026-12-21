@@ -132,6 +132,17 @@ def classify(action: Action) -> Decision:
             return Decision(CONFIRM, "loading a profile from an executable file", "pad_profile_binary")
         return Decision(SAFE)
 
+    if t == "power":
+        name = str(p.get("name", "sleep")).lower()
+        if name in {"wake", "wol", "wake_timer"}:
+            return Decision(SAFE)
+        if name == "lock":
+            return Decision(SAFE)
+        return Decision(CONFIRM, f"power {name} ends the session", f"power_{name}")
+
+    if t == "camera":
+        return Decision(SAFE)
+
     if t in {"move", "click", "drag", "scroll", "wait", "annotate", "speak", "ask", "screenshot",
              "pad_button", "pad_dpad", "pad_stick", "pad_trigger", "pad_reset"}:
         return Decision(SAFE)

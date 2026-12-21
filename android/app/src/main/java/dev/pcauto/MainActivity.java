@@ -26,6 +26,8 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
@@ -66,6 +68,11 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE = 12;
     private static final int REQ_VCD = 13;
     private static final int STAGE_ID = 0x0CA001;
+    private static final int PANEL_SCREEN = 0;
+    private static final int PANEL_PAD = 1;
+    private static final int PANEL_CAMERA = 2;
+    private static final int PANEL_TOOLS = 3;
+    private static final int REQ_CAMERA = 14;
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -89,11 +96,23 @@ public class MainActivity extends Activity {
     private ScrollView logScroll;
     private Button connectButton;
     private View padPanel;
+    private View cameraPanel;
+    private View toolsPanel;
     private Button tabScreen;
     private Button tabPad;
+    private Button tabCamera;
+    private Button tabTools;
+    private SurfaceView cameraSurface;
+    private TextView cameraState;
+    private Button cameraButton;
+    private final CameraStreamer cameraStreamer = new CameraStreamer();
+    private long pendingApk = -1;
+    private android.content.BroadcastReceiver apkReceiver;
+    private int panel = PANEL_SCREEN;
     private TextView padState;
     private Button micButton;
 
+    private int facing = android.hardware.Camera.CameraInfo.CAMERA_FACING_BACK;
     private int pcWidth = 1280;
     private int pcHeight = 720;
     private Bitmap frame;
@@ -116,9 +135,37 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        apkReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(android.content.Context context, Intent intent) {
+                long id = intent.getLongExtra(android.app.DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+                if (pendingApk != -1 && id == pendingApk) {
+                    log("apk downloaded - opening the installer", OK);
+                    Updater.install(MainActivity.this, id);
+                    pendingApk = -1;
+                }
+            }
+        };
+        registerReceiver(apkReceiver, new android.content.IntentFilter(
+                android.app.DownloadManager.ACTION_DOWNLOAD_COMPLETE));
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (apkReceiver != null) {
+            unregisterReceiver(apkReceiver);
+            apkReceiver = null;
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         mic.stop();
+        cameraStreamer.stop();
         ws.close();
     }
 
@@ -139,6 +186,12 @@ public class MainActivity extends Activity {
         padPanel = buildPad();
         padPanel.setVisibility(View.GONE);
         root.addView(padPanel);
+        cameraPanel = buildCameraPanel();
+        cameraPanel.setVisibility(View.GONE);
+        root.addView(cameraPanel);
+        toolsPanel = buildToolsPanel();
+        toolsPanel.setVisibility(View.GONE);
+        root.addView(toolsPanel);
         root.addView(buildControls());
         root.addView(buildLog());
         return root;
@@ -155,7 +208,7 @@ public class MainActivity extends Activity {
         tabScreen.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                showPanel(false);
+                showPanel(PANEL_SCREEN);
             }
         });
         tabPad = new Button(this);
@@ -164,22 +217,45 @@ public class MainActivity extends Activity {
         tabPad.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                showPanel(true);
+                showPanel(PANEL_PAD);
+            }
+        });
+        tabCamera = new Button(this);
+        tabCamera.setText("Camera");
+        tabCamera.setAllCaps(false);
+        tabCamera.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showPanel(PANEL_CAMERA);
+            }
+        });
+        tabTools = new Button(this);
+        tabTools.setText("Tools");
+        tabTools.setAllCaps(false);
+        tabTools.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showPanel(PANEL_TOOLS);
             }
         });
         tabs.addView(tabScreen, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         tabs.addView(tabPad, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        tabs.addView(tabCamera, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        tabs.addView(tabTools, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         return tabs;
     }
 
-    private void showPanel(boolean pad) {
+    private void showPanel(int which) {
+        panel = which;
         if (padPanel == null) {
             return;
         }
-        padPanel.setVisibility(pad ? View.VISIBLE : View.GONE);
+        padPanel.setVisibility(which == PANEL_PAD ? View.VISIBLE : View.GONE);
+        cameraPanel.setVisibility(which == PANEL_CAMERA ? View.VISIBLE : View.GONE);
+        toolsPanel.setVisibility(which == PANEL_TOOLS ? View.VISIBLE : View.GONE);
         View stage = findViewById(STAGE_ID);
         if (stage != null) {
-            stage.setVisibility(pad ? View.GONE : View.VISIBLE);
+            stage.setVisibility(which == PANEL_SCREEN ? View.VISIBLE : View.GONE);
         }
     }
 
@@ -470,6 +546,7 @@ public class MainActivity extends Activity {
                                         public void run() {
                                             setStatus("connected", OK);
                                             connectButton.setText("Disconnect");
+                                            checkUpdate(false);
                                         }
                                     });
                                 }
@@ -638,6 +715,24 @@ public class MainActivity extends Activity {
             } else if ("frame_meta".equals(type)) {
                 log("stream " + message.optInt("w") + "x" + message.optInt("h")
                         + " q" + message.optInt("quality"), MUTED);
+            } else if ("update".equals(type)) {
+                final String version = message.optString("version");
+                log("update pushed by the PC: " + version, ACCENT);
+                if (Updater.isNewer(version, Updater.VERSION)) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("PC Auto " + version + " is out")
+                            .setMessage("The PC published a newer build of this app.")
+                            .setPositiveButton("Download", new android.content.DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(android.content.DialogInterface dialog, int which) {
+                                    updateApp();
+                                }
+                            })
+                            .setNegativeButton("Later", null)
+                            .show();
+                }
+            } else if ("camera_status".equals(type)) {
+                log("camera " + message.optInt("fps") + " fps", MUTED);
             } else if ("error".equals(type)) {
                 log("error: " + message.optString("text"), ERROR);
             }
@@ -742,10 +837,494 @@ public class MainActivity extends Activity {
             toggleMic();
         } else if (requestCode == REQ_AUDIO) {
             toast("microphone permission denied");
+        } else if (requestCode == REQ_CAMERA) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+                startCamera();
+            } else {
+                log("camera permission denied", WARN);
+            }
         }
     }
 
-    // ------------------------------------------------------------------- gamepad
+    // -------------------------------------------------------------- phone camera
+    private View buildCameraPanel() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(Color.BLACK);
+        panel.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        cameraSurface = new SurfaceView(this);
+        panel.addView(cameraSurface, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        cameraSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override
+            public void surfaceCreated(SurfaceHolder holder) {
+                cameraStreamer.attach(holder);
+            }
+
+            @Override
+            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                cameraStreamer.attach(holder);
+            }
+
+            @Override
+            public void surfaceDestroyed(SurfaceHolder holder) {
+            }
+        });
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(SURFACE);
+        bar.setPadding(dp(8), dp(6), dp(8), dp(6));
+
+        cameraButton = button("Start camera", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                toggleCamera();
+            }
+        });
+        bar.addView(cameraButton, weight());
+        bar.addView(button("Flip", Color.parseColor("#37474F"), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                facing = facing == android.hardware.Camera.CameraInfo.CAMERA_FACING_BACK
+                        ? android.hardware.Camera.CameraInfo.CAMERA_FACING_FRONT
+                        : android.hardware.Camera.CameraInfo.CAMERA_FACING_BACK;
+                if (cameraStreamer.isRunning()) {
+                    cameraStreamer.stop();
+                    startCamera();
+                }
+            }
+        }), weight());
+        panel.addView(bar);
+
+        cameraState = new TextView(this);
+        cameraState.setTextColor(MUTED);
+        cameraState.setTextSize(11);
+        cameraState.setPadding(dp(10), dp(4), dp(10), dp(4));
+        cameraState.setText("The PC sees this as a webcam at /api/camera/stream.mjpg");
+        panel.addView(cameraState);
+        return panel;
+    }
+
+    private View buildToolsPanel() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(SURFACE);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+        panel.addView(sectionLabel("Power"));
+        LinearLayout powerRow1 = new LinearLayout(this);
+        powerRow1.setOrientation(LinearLayout.HORIZONTAL);
+        powerRow1.addView(button("Sleep", Color.parseColor("#37474F"), power("sleep", true, 0)), weight());
+        powerRow1.addView(button("Lock", Color.parseColor("#37474F"), power("lock", false, 0)), weight());
+        powerRow1.addView(button("Log off", WARN, power("logoff", true, 0)), weight());
+        panel.addView(powerRow1);
+
+        LinearLayout powerRow2 = new LinearLayout(this);
+        powerRow2.setOrientation(LinearLayout.HORIZONTAL);
+        powerRow2.addView(button("Restart", WARN, power("restart", true, 30)), weight());
+        powerRow2.addView(button("Shut down", ERROR, power("shutdown", true, 30)), weight());
+        powerRow2.addView(button("Cancel", Color.parseColor("#37474F"), power("cancel", false, 0)), weight());
+        panel.addView(powerRow2);
+
+        LinearLayout wakeRow = new LinearLayout(this);
+        wakeRow.setOrientation(LinearLayout.HORIZONTAL);
+        wakeRow.addView(button("Wake PC (WoL)", OK, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askWake();
+            }
+        }), weight());
+        wakeRow.addView(button("Find PCs", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                discover();
+            }
+        }), weight());
+        panel.addView(wakeRow);
+
+        panel.addView(sectionLabel("Updates"));
+        LinearLayout updateRow = new LinearLayout(this);
+        updateRow.setOrientation(LinearLayout.HORIZONTAL);
+        updateRow.addView(button("Check", Color.parseColor("#37474F"), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                checkUpdate(true);
+            }
+        }), weight());
+        updateRow.addView(button("Update app", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                updateApp();
+            }
+        }), weight());
+        updateRow.addView(button("Update PC", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                updatePc();
+            }
+        }), weight());
+        panel.addView(updateRow);
+
+        panel.addView(sectionLabel("Remote desktop"));
+        LinearLayout remoteRow = new LinearLayout(this);
+        remoteRow.setOrientation(LinearLayout.HORIZONTAL);
+        remoteRow.addView(button("AnyDesk", Color.parseColor("#37474F"), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showAnyDesk();
+            }
+        }), weight());
+        remoteRow.addView(button("spacedesk", Color.parseColor("#37474F"), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                spacedesk();
+            }
+        }), weight());
+        panel.addView(remoteRow);
+
+        TextView about = new TextView(this);
+        about.setTextColor(MUTED);
+        about.setTextSize(11);
+        about.setPadding(dp(4), dp(12), dp(4), dp(4));
+        about.setText("PC Auto " + Updater.VERSION + "\n"
+                + "Power off, sleep, restart, wake-on-LAN, phone camera as a webcam, "
+                + "and remote updates for both the PC app and this app.");
+        panel.addView(about);
+
+        scroll.addView(panel);
+        return scroll;
+    }
+
+    private TextView sectionLabel(String text) {
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextColor(ACCENT);
+        label.setTextSize(12);
+        label.setPadding(dp(4), dp(10), dp(4), dp(4));
+        return label;
+    }
+
+    private View.OnClickListener power(final String action, final boolean confirm, final int delay) {
+        return new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!confirm) {
+                    sendPower(action, false, delay);
+                    return;
+                }
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle(action + " the PC?")
+                        .setMessage("This ends the Windows session. Wake-on-LAN can bring it back "
+                                + "if the BIOS and network card allow it.")
+                        .setPositiveButton("Do it", new android.content.DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(android.content.DialogInterface dialog, int which) {
+                                sendPower(action, true, delay);
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            }
+        };
+    }
+
+    private void sendPower(String action, boolean confirm, int delay) {
+        JSONObject message = new JSONObject();
+        try {
+            message.put("t", "power");
+            message.put("action", action);
+            message.put("confirm", confirm);
+            message.put("delay", delay);
+        } catch (JSONException ignored) {
+        }
+        ws.sendText(message.toString());
+        log("-> power " + action + (delay > 0 ? " in " + delay + "s" : ""), WARN);
+        setStatus("power " + action + " sent", WARN);
+    }
+
+    private void askWake() {
+        final EditText input = new EditText(this);
+        input.setHint("aa:bb:cc:dd:ee:ff");
+        input.setTextColor(TEXT);
+        input.setText(prefs.getString("wol_mac", ""));
+        new AlertDialog.Builder(this)
+                .setTitle("Wake the PC")
+                .setMessage("Sends a Wake-on-LAN magic packet from this phone.")
+                .setView(input)
+                .setPositiveButton("Wake", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        final String mac = input.getText().toString().trim();
+                        prefs.edit().putString("wol_mac", mac).apply();
+                        new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    Wol.wake(mac, "255.255.255.255", 9, 4);
+                                    ui.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            log("wake packet sent to " + mac, OK);
+                                            setStatus("wake sent", OK);
+                                        }
+                                    });
+                                } catch (final Exception e) {
+                                    ui.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            log("wake failed: " + e.getMessage(), ERROR);
+                                        }
+                                    });
+                                }
+                            }
+                        }, "pcauto-wol").start();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void discover() {
+        log("searching the network for PCs...", MUTED);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final List<JSONObject> found = Discovery.scan(2500);
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (found.isEmpty()) {
+                            log("no PC answered - check the Wi-Fi and that PCAuto.exe is running", WARN);
+                            return;
+                        }
+                        final String[] labels = new String[found.size()];
+                        for (int i = 0; i < found.size(); i++) {
+                            JSONObject device = found.get(i);
+                            labels[i] = device.optString("device", "PC") + "  "
+                                    + device.optString("ip") + ":" + device.optInt("port", 8765);
+                        }
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("PCs found")
+                                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(android.content.DialogInterface dialog, int which) {
+                                        JSONObject device = found.get(which);
+                                        hostInput.setText(device.optString("ip") + ":"
+                                                + device.optInt("port", 8765));
+                                        log("selected " + labels[which], ACCENT);
+                                    }
+                                })
+                                .show();
+                    }
+                });
+            }
+        }, "pcauto-discover").start();
+    }
+
+    private void checkUpdate(final boolean showDialog) {
+        if (host.isEmpty()) {
+            toast("connect to the PC first");
+            return;
+        }
+        final String base = "http://" + host + ":" + port;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final JSONObject info = Updater.check(base, token);
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            String latest = info.optString("latest", "?");
+                            boolean newer = info.optBoolean("update_available", false);
+                            log("updates: app " + Updater.VERSION + " pc " + info.optString("current")
+                                    + " latest " + latest + (newer ? " (newer build published)" : ""), MUTED);
+                            if (showDialog && newer) {
+                                new AlertDialog.Builder(MainActivity.this)
+                                        .setTitle("Update available: " + latest)
+                                        .setMessage("Install it on the PC, this phone, or both.")
+                                        .setPositiveButton("This phone", new android.content.DialogInterface.OnClickListener() {
+                                            @Override
+                                            public void onClick(android.content.DialogInterface dialog, int which) {
+                                                updateApp();
+                                            }
+                                        })
+                                        .setNeutralButton("The PC", new android.content.DialogInterface.OnClickListener() {
+                                            @Override
+                                            public void onClick(android.content.DialogInterface dialog, int which) {
+                                                updatePc();
+                                            }
+                                        })
+                                        .setNegativeButton("Later", null)
+                                        .show();
+                            }
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            log("update check failed: " + e.getMessage(), WARN);
+                        }
+                    });
+                }
+            }
+        }, "pcauto-update-check").start();
+    }
+
+    private void updateApp() {
+        if (host.isEmpty()) {
+            toast("connect to the PC first");
+            return;
+        }
+        final String base = "http://" + host + ":" + port;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject info = Updater.check(base, token);
+                    final String latest = info.optString("latest", Updater.VERSION);
+                    pendingApk = Updater.download(MainActivity.this, base, token, latest);
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            log("downloading PC Auto " + latest + " - install prompt follows", ACCENT);
+                            toast("download started");
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            log("apk download failed: " + e.getMessage(), ERROR);
+                        }
+                    });
+                }
+            }
+        }, "pcauto-apk").start();
+    }
+
+    private void updatePc() {
+        if (!ws.isOpen()) {
+            toast("connect first");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Update the PC app?")
+                .setMessage("PC Auto downloads the newest build and restarts itself.")
+                .setPositiveButton("Update", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        final String base = "http://" + host + ":" + port;
+                        new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    JSONObject body = new JSONObject();
+                                    body.put("confirm", true);
+                                    final JSONObject result = Api.postJson(base + "/api/update/apply",
+                                            token, body.toString());
+                                    ui.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            log("pc update: " + result.optString("result",
+                                                    result.optString("latest")), ACCENT);
+                                        }
+                                    });
+                                } catch (final Exception e) {
+                                    ui.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            log("pc update failed: " + e.getMessage(), ERROR);
+                                        }
+                                    });
+                                }
+                            }
+                        }, "pcauto-pc-update").start();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void spacedesk() {
+        final String base = "http://" + host + ":" + port;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final JSONObject info = Api.getJson(base + "/api/remote/spacedesk", token);
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            log("spacedesk installed=" + info.optBoolean("installed")
+                                    + " service=" + info.optString("service"), MUTED);
+                            toast(info.optString("hint", "spacedesk status"));
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            log("spacedesk: " + e.getMessage(), WARN);
+                        }
+                    });
+                }
+            }
+        }, "pcauto-spacedesk").start();
+    }
+
+    private void toggleCamera() {
+        if (cameraStreamer.isRunning()) {
+            cameraStreamer.stop();
+            cameraButton.setText("Start camera");
+            cameraState.setText("camera stopped");
+            log("camera stopped", MUTED);
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            return;
+        }
+        startCamera();
+    }
+
+    private void startCamera() {
+        if (!ws.isOpen()) {
+            toast("connect to the PC first");
+            return;
+        }
+        boolean ok = cameraStreamer.start(cameraSurface, new CameraStreamer.Sink() {
+            @Override
+            public void onFrame(final String base64Jpeg, final int width, final int height) {
+                ws.sendText(CameraStreamer.message(base64Jpeg, width, height));
+            }
+
+            @Override
+            public void onError(final String message) {
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        log("camera: " + message, ERROR);
+                        cameraState.setText(message);
+                    }
+                });
+            }
+        }, facing);
+        cameraButton.setText(ok ? "Stop camera" : "Start camera");
+        if (ok) {
+            cameraState.setText("streaming to the PC - available there as a webcam");
+            log("camera streaming", OK);
+        }
+    }
+
     private View buildPad() {
         ScrollView scroll = new ScrollView(this);
         scroll.setLayoutParams(new LinearLayout.LayoutParams(

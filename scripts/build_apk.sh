@@ -25,7 +25,7 @@ done
 
 APP="$ROOT/android/app/src/main"
 BUILD="$ROOT/build/apk"
-DIST="$ROOT/dist"
+DIST="$ROOT/dist/android"
 mkdir -p "$DIST"
 rm -rf "$BUILD"
 mkdir -p "$BUILD/gen" "$BUILD/classes" "$BUILD/dex" "$BUILD/res"

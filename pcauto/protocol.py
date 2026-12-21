@@ -28,6 +28,8 @@ C_CONTROL = "control"          # {"action": "start"|"pause"|"stop"|"takeover"|"a
 C_UPLOAD = "upload"            # {"upload_id": str, "kind": "script"|"video"|"text", "text": optional}
 C_ANNOTATE = "annotate"        # {"shape": {...}} remote drawing on the PC screen
 C_TAP = "tap"                  # {"x": int, "y": int} click at PC coordinates from the preview
+C_CAMERA = "camera"            # {"data": b64 jpeg, "w": int, "h": int} phone as a webcam
+C_POWER = "power"              # {"action": "sleep"|..., "confirm": bool, "delay": int}
 C_PING = "ping"
 
 # PC -> remote
@@ -40,6 +42,8 @@ E_FRAME_META = "frame_meta"    # {"w","h","scale","fps"}
 E_PONG = "pong"
 E_ERROR = "error"              # {"text": str}
 E_PAIR_INFO = "pair_info"      # {"code", "host", "port", "device"}
+E_UPDATE = "update"            # {"version", "url", "notes"} newer build available
+E_CAMERA = "camera_status"     # {"has_frame", "fps", ...}
 
 CONTROL_ACTIONS = {"start", "pause", "stop", "takeover", "approve", "deny"}
 
