@@ -65,9 +65,18 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
-      - name: Install SDK packages
-        run: sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
+      # No android-actions/setup-android: it installs the retired "tools"
+      # package and fails on current runners. The image already ships the SDK.
+      - name: Make sure android-34 and build-tools 34.0.0 are present
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [[ -d "$SDK/platforms/android-34" && -d "$SDK/build-tools/34.0.0" ]]; then
+            echo "already installed in $SDK"
+            exit 0
+          fi
+          SDKMGR="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)"
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" --install "platforms;android-34" "build-tools;34.0.0"
       - name: Build APK
         run: ./scripts/build_apk.sh
       - uses: actions/upload-artifact@v4
