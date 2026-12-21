@@ -33,6 +33,11 @@ HELP = """\
               power wake aa:bb:cc:dd:ee:ff    magic packet to any PC
   camera      status|shot|record|stop         phone camera as a PC video source
   update      check|apply|apk|push            self-update the exe, push the apk
+  ai          status|providers|key <provider> <key>|model <name>|provider <name>
+              ai control on|off              let the AI act on this PC
+              ai link [password] [minutes]   link code + QR for the phone
+              ai chat <text>                 talk to the AI from here
+              ai plugins|plugin <name> on|off
   pad         press a|release a|stick left 0.5 -1|reset|profile <file.vcd>
   remote      anydesk|spacedesk [start|stop|open]
   task        <prompt>                        run a task now
@@ -63,6 +68,7 @@ class Console:
             "devices": self._devices, "revoke": self._revoke,
             "power": self._power,
             "camera": self._camera,
+            "ai": self._ai, "chat": self._ai,
             "update": self._update,
             "pad": self._pad, "gamepad": self._pad,
             "remote": self._remote,
@@ -201,6 +207,159 @@ class Console:
             self._say(power_mod.arm_wake_timer(float(args[1])))
         delay = int(args[1]) if len(args) > 1 and args[1].isdigit() else 0
         self._say(power_mod.run(action, delay))
+        return True
+
+    # --------------------------------------------------------------------- AI
+    def _ai(self, args: list[str]) -> bool:
+        from pcauto.core import ai as ai_mod
+        from pcauto.core import qr as qr_mod
+
+        runtime = self.runtime
+        sub = (args[0].lower() if args else "status")
+
+        if sub in {"status", "info", ""}:
+            config = runtime.ai
+            state = "ready" if config.enabled else "needs a key"
+            self._say(f"ai       {config.provider} / {config.model or '-'}  key {config.key_hint or 'none'}  ({state})")
+            self._say(f"control  {'on' if config.allow_control else 'off'}   "
+                      f"plugins {len(runtime.plugins.schema())} active of {len(runtime.plugins.names())}")
+            links = runtime.links.list()
+            if links:
+                self._say(f"links    {len(links)} (latest {links[0]['code']}, "
+                          f"{'password' if links[0]['password'] else 'open'})")
+            self._say("try: ai key openai sk-...   |   ai link mypass 30   |   ai chat hello")
+            return True
+
+        if sub in {"providers", "list"}:
+            for name, preset in ai_mod.PROVIDERS.items():
+                mark = "*" if name == runtime.ai.provider else " "
+                self._say(f" {mark} {name:<11} {preset['label']:<26} {preset['docs']}")
+            return True
+
+        if sub == "key":
+            if len(args) < 3:
+                self._say("usage: ai key <provider> <api-key>   (provider: openai, openrouter, groq, "
+                          "ollama, lmstudio, anthropic, gemini, custom)")
+                return True
+            provider = args[1].lower()
+            if provider not in ai_mod.PROVIDERS:
+                self._say(f"unknown provider {provider!r}")
+                return True
+            runtime.ai.set_provider(provider)
+            runtime.ai.api_key = args[2].strip()
+            runtime.ai.save()
+            runtime.ai_sessions.clear()
+            self._say(f"saved: {runtime.ai.provider} / {runtime.ai.model}  key {runtime.ai.key_hint}")
+            try:
+                result = ai_mod.test_provider(runtime.ai)
+                self._say(f"test: {result['reply'] or 'no reply'}  ({result['ms']} ms)")
+            except Exception as exc:
+                self._say(f"test failed: {exc}")
+            return True
+
+        if sub in {"model", "base", "provider"}:
+            if len(args) < 2:
+                self._say(f"usage: ai {sub} <value>")
+                return True
+            if sub == "provider":
+                runtime.ai.set_provider(args[1])
+            elif sub == "model":
+                runtime.ai.model = args[1]
+            else:
+                runtime.ai.base_url = args[1]
+            runtime.ai.save()
+            runtime.ai_sessions.clear()
+            self._say(f"{sub} = {getattr(runtime.ai, 'model' if sub != 'base' else 'base_url')}")
+            return True
+
+        if sub == "control":
+            value = (args[1].lower() if len(args) > 1 else "on") in {"on", "yes", "1", "true"}
+            runtime.ai.allow_control = value
+            runtime.ai.save()
+            self._say(f"AI control {'enabled - it can use the mouse and keyboard' if value else 'disabled - chat only'}")
+            return True
+
+        if sub == "test":
+            try:
+                result = ai_mod.test_provider(runtime.ai)
+                self._say(f"{result['provider']} / {result['model']}: {result['reply']}  ({result['ms']} ms)")
+            except Exception as exc:
+                self._say(f"test failed: {exc}")
+            return True
+
+        if sub in {"link", "pair", "qr"}:
+            password = args[1] if len(args) > 1 and not args[1].isdigit() else ""
+            minutes = int(args[2]) if len(args) > 2 and args[2].isdigit() else (
+                int(args[1]) if len(args) > 1 and args[1].isdigit() else 0)
+            addresses = runtime.config.lan_addresses() or ["127.0.0.1"]
+            record = runtime.links.create(name="phone", scope="control", password=password,
+                                          ttl_seconds=minutes * 60)
+            deep = qr_mod.ai_link_url(addresses[0], runtime.config.port, record["code"],
+                                      password=bool(password))
+            web = f"http://{addresses[0]}:{runtime.config.port}/ai/link?code={record['code']}"
+            self._say(f"link code {record['code']}  {'password required' if password else 'no password'}"
+                      + (f"  expires in {minutes} min" if minutes else ""))
+            self._say(f"phone deep link  {deep}")
+            self._say(f"browser link     {web}")
+            self._say("scan or type the code in the app (AI tab -> Link)")
+            for line in qr_mod.ascii_art(deep).splitlines():
+                self._say(line)
+            return True
+
+        if sub == "links":
+            for link in runtime.links.list():
+                self._say(f" {link['code']}  {link['name']:<10} {link['scope']:<8} "
+                          f"{'password' if link['password'] else 'open':<9} used {link['used']}")
+            if not runtime.links.list():
+                self._say("no links yet - 'ai link' creates one")
+            return True
+
+        if sub == "revoke":
+            if len(args) < 2:
+                self._say("usage: ai revoke <code>")
+                return True
+            self._say("revoked" if runtime.links.revoke(args[1]) else "no such code")
+            return True
+
+        if sub == "plugins":
+            for plugin in runtime.plugins.list():
+                flag = "on " if plugin["enabled"] else "off"
+                self._say(f" [{flag}] {plugin['name']:<18} {plugin['kind']:<8} {plugin['description'][:60]}")
+            self._say("plugins live in " + str(runtime.plugins.home / "plugins"))
+            return True
+
+        if sub == "plugin":
+            if len(args) < 3:
+                self._say("usage: ai plugin <name> on|off")
+                return True
+            enabled = runtime.plugins.set_enabled(args[1], args[2].lower() in {"on", "yes", "1", "true"})
+            self._say(f"{args[1]} {'enabled' if enabled else 'disabled'}")
+            return True
+
+        if sub in {"chat", "ask"}:
+            text = " ".join(args[1:]).strip()
+            if not text:
+                self._say("usage: ai chat <what you want>")
+                return True
+            try:
+                result = runtime.ai_chat(text, client="console")
+            except Exception as exc:
+                self._say(f"ai failed: {exc}")
+                return True
+            for action in result.get("actions") or []:
+                outcome = action.get("result") or {}
+                ok = outcome.get("ok", True) if isinstance(outcome, dict) else True
+                self._say(f"  tool {action.get('tool')}: {'ok' if ok else outcome.get('error', 'failed')}")
+            self._say(f"ai> {result['reply']}")
+            return True
+
+        if sub == "reset":
+            runtime.ai_sessions.clear()
+            self._say("conversation cleared")
+            return True
+
+        self._say("usage: ai status|providers|key|model|provider|control|test|link|links|revoke|"
+                  "plugins|plugin|chat|reset")
         return True
 
     def _camera(self, args: list[str]) -> bool:

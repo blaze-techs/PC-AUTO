@@ -12,18 +12,18 @@ Windows executables and one APK.
 
 ```
 pcauto/core/     actions, capture, executor, safety, gamepad, agent, llm, asr, video, script,
-                 hud, power, camera, update, qr
+                 hud, power, camera, update, qr, ai, plugins, links
 pcauto/server/   FastAPI app, connection hub, browser console, discovery (UDP beacon)
 pcauto/desktop/  main.py (PCAuto), console.py (interactive REPL), vcontroller.py, tinytask.py
 pcauto/remote/   anydesk.py, spacedesk.py (full remote desktop handoffs)
 pcauto/cli.py    `pcauto` command line (serve/prompt/script/doctor/pair/devices)
-android/         plain Java app, no Gradle (Screen, Gamepad, Camera, Tools tabs)
+android/         plain Java app, no Gradle (Screen, Gamepad, Camera, Tools, AI tabs)
 examples/        gamepad.pcascript, jumpig.vcd (a real Virtual Controller profile)
 packaging/       PyInstaller specs + requirements-win.txt
 scripts/         build_apk.sh (aapt2 only), build_exe.sh (Wine), build_exe.ps1,
                  make_release.py (zip + manifest.json + sha256)
 docs/            ARCHITECTURE, PROTOCOL, SECURITY, ANDROID, REPLICA-NOTES
-tests/           pytest, 97 tests, no real input injection
+tests/           pytest, 130 tests, no real input injection
 dist/            windows/ (three exes), android/ (APK), release/<ver>/ (manifest + zip)
 ```
 
@@ -88,11 +88,46 @@ python -m pcauto.cli doctor            # environment report
   disables, `--console` forces).
 * Discovery: UDP 8766, magic `PCAUTO1`; the APK's **Find PCs** scans for it.
 
+## 1.2 additions (AI + APK crash fix)
+
+* `pcauto/core/ai.py` — `AIConfig` (provider presets, key in `~/.pcauto/ai.json`,
+  mode 600) and `AISession` (tool-calling loop, per-client history). Speaks
+  OpenAI chat/completions and Anthropic messages; stdlib `urllib` only.
+* `pcauto/core/plugins.py` — `PluginRegistry`: built-in tools (`pc_task`,
+  `open_app`, `type_text`, `press_keys`, `click`, `run_script`, `power`,
+  `screenshot`, `camera_snapshot`, `pc_status`) plus user JSON plugins in
+  `~/.pcauto/plugins/` (`http` or `command`, `{{arg}}` substitution,
+  `command` needs `--allow-shell`).
+* `pcauto/core/links.py` — `LinkStore`: 6-char codes, PBKDF2 password hashes,
+  scope (`control`/`chat`), expiry, revoke. `/ai/link` is the password page.
+* Hub tokens carry a `scope`; `hub.auth(token, scope)` treats `remote` as a
+  superset. A `chat`-scoped link token is stripped of `control` server-side
+  before the model runs (`_link_allows_control`).
+* APK crash causes (all fixed): frames decoded on the WS reader thread; UI
+  touched from background threads; NPE on close killed the reader; `onOpen`
+  never called. Frames are now coalesced (`pendingFrame`) and decoded on
+  `pcauto-frames` at `inSampleSize=2` for >1200px desktops. `App.java` logs
+  crashes to `files/crash.log`, readable via Tools → Crash log.
+* `Hub.publish_frame` drops a frame while one is in flight
+  (`_frame_pending`/`frames_dropped`) so a slow client cannot grow PC memory.
+* `scripts/build_apk.sh` no longer hardcodes `--version-code/--version-name`;
+  the manifest is the single source (it silently overrode it before).
+
+## Testing the app without a device
+
+No `/dev/kvm`, so the APK cannot run in an emulator. Instead compile the real
+`Api.java` + `WsClient.java` against `org.json` (Maven `json-20240303.jar`) plus
+a stub `android/util/Base64.java`, and drive them against a live
+`python -m pcauto.cli serve --dry-run`. That catches protocol/JSON mismatches
+and reader-thread bugs (it is how the missing `onOpen` callback was found).
+
 ## Status / next steps
 
 * Working: agent loop, offline planner, safety gate, scripts, video planning,
   pairing, phone remote, HUD, virtual gamepad (`.vcd` import, APK Gamepad tab),
   AnyDesk handoff, both build pipelines.
+* AI: chat + tool control, linking (code/QR/password), plugins, chat in the APK,
+  browser console and REPL.
 * Not done: on-device ASR (uses PC-side faster-whisper or OpenAI API), WebRTC
   transport (JPEG-over-WebSocket today), code-signed installers, Play Store
   packaging. spacedesk is detected/launched but its driver is not bundled

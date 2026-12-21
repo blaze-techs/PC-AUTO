@@ -16,9 +16,28 @@ and newer. It has no third-party dependencies: no AndroidX, no OkHttp, no Gradle
 | **Pause / Take over / STOP** | task control |
 | **Approve / Deny** | answers the approval dialog, also shown as a popup |
 | log pane | every step, warning and error, colour coded |
+| **AI** tab | chat with the PC's AI, tool-call log, **Control** on/off, **Model**, **Link**, **Clear** |
+| **Link** | enter the 6-character code (and password) printed by `ai link`, or scan its QR |
+| **Tools → AI status / Crash log** | what the AI can do, and any crash the app recorded |
 
 The token is stored in `SharedPreferences`; use **Disconnect** or revoke it from
 the PC (`pcauto devices --revoke`) if the phone is lost.
+
+An AI link token is stored separately (`ai_token`) and is used for AI calls when
+present; it survives restarts and can be revoked on the PC with `ai revoke <code>`.
+
+## Linking with a QR code
+
+`ai link` on the PC prints `pcauto://ai?host=…&port=…&code=…`. The app registers
+that scheme, so scanning the QR with the phone camera opens PC Auto with the
+address filled in and the link redeemed automatically (a password-protected link
+opens the password prompt first).
+
+## When it crashes
+
+`App.java` installs an uncaught-exception handler and writes the stack trace to
+`files/crash.log` inside the app sandbox. **Tools → Crash log** shows it, with
+**Send** (share sheet) and **Clear**.
 
 ## Building
 

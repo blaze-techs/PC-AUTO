@@ -35,9 +35,9 @@ replicas of the two small Windows helpers the original concept relies on:
 
 ---
 
-**Download 1.1.0:** [Windows bundle](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.1.0/PC-Auto-1.1.0-win-x64.zip) ·
-[Android APK](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.1.0/PC-Auto-1.1.0-android.apk) ·
-[release notes](https://github.com/blaze-techs/PC-AUTO/releases/tag/v1.1.0)
+**Download 1.2.0:** [Windows bundle](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.2.0/PC-Auto-1.2.0-win-x64.zip) ·
+[Android APK](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.2.0/PC-Auto-1.2.0-android.apk) ·
+[release notes](https://github.com/blaze-techs/PC-AUTO/releases/tag/v1.2.0)
 
 ## What you get
 
@@ -46,7 +46,7 @@ replicas of the two small Windows helpers the original concept relies on:
 | `dist/windows/PCAuto.exe` | Desktop app: overlay HUD, agent, relay server, pairing code, browser console |
 | `dist/windows/VirtualController.exe` | Isolated input injection service: mouse, keyboard and virtual gamepad (JSON-lines socket, token auth) |
 | `dist/windows/TinyTask.exe` | Macro recorder/player for `.pcascript` files (`record`, `run`, `show`, `convert`) |
-| `dist/android/PC-Auto.apk` | Android remote: live screen preview, phone microphone and camera, prompt box, file upload, power panel, task monitor |
+| `dist/android/PC-Auto.apk` | Android remote: live screen preview, phone microphone and camera, prompt box, AI chat + link tab, file upload, power panel, task monitor, crash log |
 
 Five ways to drive the PC:
 
@@ -64,6 +64,102 @@ Five ways to drive the PC:
 
 Need the full desktop, not a preview? Press **Full remote** and PC Auto starts
 AnyDesk, sets an unattended password and shows you the ID to connect to.
+
+### The AI, and how to link it
+
+New in 1.2.0: PC Auto ships an assistant that can both **chat** and **act** on the
+PC. It runs inside `PCAuto.exe`, so the key never leaves your machine and the
+phone only ever talks to your PC.
+
+```
+phone (AI tab) ──┐
+browser console ─┼──▶ PCAuto.exe  /api/ai/chat ──▶ your provider (OpenAI, Ollama, …)
+console `ai chat`┘                                   │
+                                                     └─ tool calls ──▶ executor + guard
+```
+
+**1. Give the PC a brain.** One command, any OpenAI-compatible endpoint:
+
+```
+PCAuto> ai key openai sk-...            # or openrouter, groq, anthropic, gemini
+PCAuto> ai key ollama                   # local, no key needed (ollama serve)
+PCAuto> ai providers                    # what is available, and the docs link
+PCAuto> ai test                         # round-trip check, prints the reply
+```
+
+The key is written to `~/.pcauto/ai.json` with mode 600, and `ai status` only
+ever shows the last four characters. The browser console and the phone can set
+the model, but only the PC can set the key.
+
+**2. Decide what it may do.**
+
+```
+PCAuto> ai control on      # it can use the mouse and keyboard (default)
+PCAuto> ai control off     # chat only, no tools are sent to the model
+```
+
+Even with control on, every action goes through the same safety guard as a typed
+prompt: in `confirm` mode the PC asks before anything destructive, and
+`--guard strict` or `--guard dry` still apply. The model can call these tools:
+
+| Tool | What it does |
+|---|---|
+| `pc_task` | hands a goal to the computer-use agent (screenshots + mouse/keyboard loop) |
+| `open_app`, `type_text`, `press_keys`, `click` | single input actions |
+| `run_script` | runs a list of PC Auto actions |
+| `power` | sleep, hibernate, shutdown, restart, lock, logoff, cancel — destructive ones need `confirm` and are refused in dry/strict mode |
+| `screenshot`, `camera_snapshot`, `pc_status` | look at the screen or the phone camera, report state |
+
+**3. Link the phone (or a browser) with a code, a QR, or a password-protected link.**
+
+```
+PCAuto> ai link              # open link, no password
+PCAuto> ai link hunter2      # password-protected link
+PCAuto> ai link hunter2 30   # ... that expires in 30 minutes
+```
+
+That prints a 6-character code, a `pcauto://ai?host=…&code=…` deep link and an
+ASCII QR. On the phone: **AI tab → Link**, type the code (and password). Or scan
+the QR with the phone camera — it opens the app already linked. For a browser,
+open the printed `http://<pc>:8765/ai/link?code=…` URL: it asks for the password
+and then shows the token.
+
+Links live in `~/.pcauto/links.json` (passwords are PBKDF2 hashes, never plain
+text), carry a scope — `control` or `chat` — and can be revoked:
+
+```
+PCAuto> ai links             # what exists, how often used
+PCAuto> ai revoke xdbj3d
+```
+
+A `chat`-scoped link cannot act on the PC even if it asks to; the server strips
+the control flag before the model is called.
+
+**4. Talk to it.** Anywhere:
+
+* phone **AI tab** — chat box, tool-call log, **Control** toggle, **Model** picker,
+  **Link**, **Clear**;
+* browser console → **AI** section — chat, link button with QR, plugin list;
+* `PCAuto> ai chat open notepad and type the shopping list`.
+
+**5. Plugins — teach the AI your own devices.** Drop a JSON file in
+`~/.pcauto/plugins/` and the AI can call it like any built-in tool:
+
+```json
+{"name": "desk_light",
+ "description": "Switch the desk light on or off",
+ "parameters": {"type": "object", "properties": {"on": {"type": "boolean"}}},
+ "type": "http", "method": "POST",
+ "url": "http://192.168.1.50/api/light", "body": {"on": "{{on}}"}}
+```
+
+`{{name}}` placeholders are filled from the model's arguments. `"type": "command"`
+plugins run a local program and are only loaded with `--allow-shell`; they are
+refused outright in `dry`/`strict` guard modes. Manage them with
+`ai plugins` and `ai plugin desk_light off`, or from the phone's AI status sheet.
+
+**Chat history** is per client (phone, browser, console) and kept in memory; the
+phone's **Clear** button starts a fresh conversation.
 
 ### Power control
 

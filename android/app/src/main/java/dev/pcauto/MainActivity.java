@@ -72,6 +72,7 @@ public class MainActivity extends Activity {
     private static final int PANEL_PAD = 1;
     private static final int PANEL_CAMERA = 2;
     private static final int PANEL_TOOLS = 3;
+    private static final int PANEL_AI = 4;
     private static final int REQ_CAMERA = 14;
     private static final Charset UTF8 = Charset.forName("UTF-8");
 
@@ -112,10 +113,31 @@ public class MainActivity extends Activity {
     private TextView padState;
     private Button micButton;
 
+    private Button tabAi;
+    private View aiPanel;
+    private TextView aiState;
+    private TextView aiTranscript;
+    private ScrollView aiScroll;
+    private EditText aiInput;
+    private final List<SpannableStringBuilder> aiLines = new ArrayList<>();
+    private String aiToken = "";
+    private boolean aiControl = true;
+    private String aiModel = "";
+    private String pendingDeepLinkCode = "";
+    private String pendingDeepLinkPassword = "";
+    private boolean pendingDeepLinkNeedsPassword;
+
     private int facing = android.hardware.Camera.CameraInfo.CAMERA_FACING_BACK;
     private int pcWidth = 1280;
     private int pcHeight = 720;
-    private Bitmap frame;
+    private volatile Bitmap frame;
+
+    // Frames arrive faster than they can be decoded. Keep only the newest one
+    // pending and decode on a worker thread: posting every frame to the UI
+    // thread queued hundreds of megabytes of JPEG and killed the app.
+    private final Object frameLock = new Object();
+    private byte[] pendingFrame;
+    private boolean frameWorkerRunning;
 
     // ------------------------------------------------------------------ lifecycle
     @Override
@@ -125,13 +147,23 @@ public class MainActivity extends Activity {
         host = prefs.getString("host", "");
         token = prefs.getString("token", "");
         setContentView(buildUi());
+        aiToken = prefs.getString("ai_token", "");
+        aiControl = prefs.getBoolean("ai_control", true);
         if (!host.isEmpty()) {
             hostInput.setText(host);
         }
+        handleDeepLink(getIntent());
         if (!token.isEmpty()) {
             log("paired earlier, connecting…", MUTED);
             connect(false);
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleDeepLink(intent);
     }
 
     @Override
@@ -192,6 +224,9 @@ public class MainActivity extends Activity {
         toolsPanel = buildToolsPanel();
         toolsPanel.setVisibility(View.GONE);
         root.addView(toolsPanel);
+        aiPanel = buildAiPanel();
+        aiPanel.setVisibility(View.GONE);
+        root.addView(aiPanel);
         root.addView(buildControls());
         root.addView(buildLog());
         return root;
@@ -238,10 +273,20 @@ public class MainActivity extends Activity {
                 showPanel(PANEL_TOOLS);
             }
         });
+        tabAi = new Button(this);
+        tabAi.setText("AI");
+        tabAi.setAllCaps(false);
+        tabAi.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showPanel(PANEL_AI);
+            }
+        });
         tabs.addView(tabScreen, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         tabs.addView(tabPad, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         tabs.addView(tabCamera, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         tabs.addView(tabTools, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        tabs.addView(tabAi, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         return tabs;
     }
 
@@ -253,6 +298,9 @@ public class MainActivity extends Activity {
         padPanel.setVisibility(which == PANEL_PAD ? View.VISIBLE : View.GONE);
         cameraPanel.setVisibility(which == PANEL_CAMERA ? View.VISIBLE : View.GONE);
         toolsPanel.setVisibility(which == PANEL_TOOLS ? View.VISIBLE : View.GONE);
+        if (aiPanel != null) {
+            aiPanel.setVisibility(which == PANEL_AI ? View.VISIBLE : View.GONE);
+        }
         View stage = findViewById(STAGE_ID);
         if (stage != null) {
             stage.setVisibility(which == PANEL_SCREEN ? View.VISIBLE : View.GONE);
@@ -547,6 +595,7 @@ public class MainActivity extends Activity {
                                             setStatus("connected", OK);
                                             connectButton.setText("Disconnect");
                                             checkUpdate(false);
+                                            aiStatus();
                                         }
                                     });
                                 }
@@ -563,12 +612,7 @@ public class MainActivity extends Activity {
 
                                 @Override
                                 public void onBinary(final byte[] data) {
-                                    ui.post(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            handleFrame(data);
-                                        }
-                                    });
+                                    queueFrame(data);
                                 }
 
                                 @Override
@@ -599,7 +643,51 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------- frames
-    private void handleFrame(byte[] payload) {
+    private void queueFrame(byte[] payload) {
+        synchronized (frameLock) {
+            pendingFrame = payload;
+            if (frameWorkerRunning) {
+                return;
+            }
+            frameWorkerRunning = true;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                decodeLoop();
+            }
+        }, "pcauto-frames").start();
+    }
+
+    private void decodeLoop() {
+        while (true) {
+            byte[] payload;
+            synchronized (frameLock) {
+                payload = pendingFrame;
+                pendingFrame = null;
+                if (payload == null) {
+                    frameWorkerRunning = false;
+                    return;
+                }
+            }
+            final Bitmap bitmap = decodeFrame(payload);
+            if (bitmap == null) {
+                continue;
+            }
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    preview.setImageBitmap(bitmap);
+                    frame = bitmap;
+                }
+            });
+        }
+    }
+
+    private Bitmap decodeFrame(byte[] payload) {
         int newline = -1;
         for (int i = 0; i < Math.min(payload.length, 160); i++) {
             if (payload[i] == '\n') {
@@ -607,8 +695,8 @@ public class MainActivity extends Activity {
                 break;
             }
         }
-        if (newline < 0) {
-            return;
+        if (newline < 0 || payload.length - newline - 1 <= 0) {
+            return null;
         }
         String header = new String(payload, 0, newline, UTF8);
         String[] parts = header.split(" ");
@@ -620,22 +708,24 @@ public class MainActivity extends Activity {
             }
         }
         BitmapFactory.Options options = new BitmapFactory.Options();
-        options.inSampleSize = pcWidth > 1600 ? 2 : 1;
-        Bitmap bitmap = BitmapFactory.decodeByteArray(payload, newline + 1,
-                payload.length - newline - 1, options);
-        if (bitmap == null) {
-            return;
-        }
-        preview.setImageBitmap(bitmap);
-        Bitmap old = frame;
-        frame = bitmap;
-        if (old != null && old != bitmap) {
-            old.recycle();
+        // Half resolution keeps the preview smooth on a phone and cuts the
+        // decoded size by 4x; tap coordinates stay correct because they are
+        // normalised against the bitmap we actually drew.
+        options.inSampleSize = pcWidth > 1200 ? 2 : 1;
+        options.inPreferredConfig = Bitmap.Config.RGB_565;
+        try {
+            // Never recycle the previous bitmap: the ImageView may still be
+            // drawing it, and recycling it crashed the render thread.
+            return BitmapFactory.decodeByteArray(payload, newline + 1,
+                    payload.length - newline - 1, options);
+        } catch (Throwable t) {
+            return null;
         }
     }
 
     private void sendTap(float touchX, float touchY) {
-        if (frame == null || !ws.isOpen()) {
+        Bitmap current = frame;
+        if (current == null || !ws.isOpen()) {
             return;
         }
         Matrix inverse = new Matrix();
@@ -644,8 +734,8 @@ public class MainActivity extends Activity {
         }
         float[] point = {touchX, touchY};
         inverse.mapPoints(point);
-        float nx = point[0] / frame.getWidth();
-        float ny = point[1] / frame.getHeight();
+        float nx = point[0] / current.getWidth();
+        float ny = point[1] / current.getHeight();
         if (nx < 0 || nx > 1 || ny < 0 || ny > 1) {
             return;
         }
@@ -738,10 +828,16 @@ public class MainActivity extends Activity {
             }
         } catch (JSONException e) {
             log("bad message: " + raw, ERROR);
+        } catch (Throwable t) {
+            // One malformed message must never take the whole screen down.
+            log("message error: " + t, ERROR);
         }
     }
 
     private void askApproval(JSONObject message) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle("Approve this action?")
                 .setMessage(message.optString("description") + "\n\n" + message.optString("reason"))
@@ -971,6 +1067,24 @@ public class MainActivity extends Activity {
             }
         }), weight());
         panel.addView(updateRow);
+
+        panel.addView(sectionLabel("AI"));
+        LinearLayout aiRow = new LinearLayout(this);
+        aiRow.setOrientation(LinearLayout.HORIZONTAL);
+        aiRow.addView(button("AI status", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                aiStatus();
+                showPanel(PANEL_AI);
+            }
+        }), weight());
+        aiRow.addView(button("Crash log", Color.parseColor("#37474F"), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showCrashLog();
+            }
+        }), weight());
+        panel.addView(aiRow);
 
         panel.addView(sectionLabel("Remote desktop"));
         LinearLayout remoteRow = new LinearLayout(this);
@@ -1591,6 +1705,449 @@ public class MainActivity extends Activity {
         }
     }
 
+    // --------------------------------------------------------------------- AI
+    private View buildAiPanel() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(BG);
+        panel.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        aiState = new TextView(this);
+        aiState.setTextColor(MUTED);
+        aiState.setTextSize(11);
+        aiState.setPadding(dp(10), dp(6), dp(10), dp(6));
+        aiState.setBackgroundColor(SURFACE);
+        aiState.setText("AI: connect to the PC to check");
+        panel.addView(aiState);
+
+        aiScroll = new ScrollView(this);
+        aiTranscript = new TextView(this);
+        aiTranscript.setTextColor(TEXT);
+        aiTranscript.setTextSize(13);
+        aiTranscript.setPadding(dp(10), dp(8), dp(10), dp(8));
+        aiScroll.addView(aiTranscript);
+        panel.addView(aiScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setBackgroundColor(SURFACE);
+        inputRow.setPadding(dp(8), dp(6), dp(8), dp(6));
+        aiInput = new EditText(this);
+        aiInput.setHint("Ask the AI, or tell it what to do on the PC");
+        aiInput.setTextColor(TEXT);
+        aiInput.setHintTextColor(MUTED);
+        aiInput.setTextSize(13);
+        aiInput.setSingleLine(true);
+        inputRow.addView(aiInput, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        inputRow.addView(button("Send", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                aiSend();
+            }
+        }));
+        panel.addView(inputRow);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setBackgroundColor(SURFACE);
+        actions.setPadding(dp(6), 0, dp(6), dp(6));
+        actions.addView(button("Link", OK, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                aiLinkDialog("");
+            }
+        }), weight());
+        actions.addView(button("Control", Color.parseColor("#37474F"), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                aiControl = !aiControl;
+                prefs.edit().putBoolean("ai_control", aiControl).apply();
+                aiLog(aiControl ? "the AI may act on the PC" : "chat only - the AI cannot act",
+                        aiControl ? OK : WARN);
+                refreshAiState();
+            }
+        }), weight());
+        actions.addView(button("Model", Color.parseColor("#37474F"), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                aiModelDialog();
+            }
+        }), weight());
+        actions.addView(button("Clear", Color.parseColor("#37474F"), new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                aiLines.clear();
+                aiTranscript.setText("");
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Api.postJson("http://" + host + ":" + port + "/api/ai/reset",
+                                    aiToken(), "{}");
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }, "pcauto-ai-reset").start();
+            }
+        }), weight());
+        panel.addView(actions);
+
+        aiLog("Link with a code from the PC (ai link), or just chat once the PC has an AI key.",
+                MUTED);
+        return panel;
+    }
+
+    private String aiToken() {
+        return aiToken.isEmpty() ? token : aiToken;
+    }
+
+    private void aiLog(final String text, final int colour) {
+        if (TextUtils.isEmpty(text)) {
+            return;
+        }
+        onUi(new Runnable() {
+            @Override
+            public void run() {
+                SpannableStringBuilder line = new SpannableStringBuilder(text);
+                line.setSpan(new ForegroundColorSpan(colour), 0, line.length(),
+                        SpannableStringBuilder.SPAN_EXCLUSIVE_EXCLUSIVE);
+                aiLines.add(line);
+                while (aiLines.size() > 200) {
+                    aiLines.remove(0);
+                }
+                SpannableStringBuilder builder = new SpannableStringBuilder();
+                for (SpannableStringBuilder entry : aiLines) {
+                    builder.append(entry).append('\n');
+                }
+                aiTranscript.setText(builder);
+                aiScroll.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        aiScroll.fullScroll(View.FOCUS_DOWN);
+                    }
+                });
+            }
+        });
+    }
+
+    private void refreshAiState() {
+        if (aiState == null) {
+            return;
+        }
+        aiState.setText((aiModel.isEmpty() ? "AI" : aiModel)
+                + (aiControl ? "  -  can act" : "  -  chat only")
+                + (aiToken.isEmpty() ? "" : "  -  linked"));
+    }
+
+    private void aiStatus() {
+        if (host.isEmpty() || !ws.isOpen()) {
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final JSONObject info = Api.getJson("http://" + host + ":" + port + "/api/ai",
+                            aiToken());
+                    final JSONObject config = info.optJSONObject("config");
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (config == null) {
+                                return;
+                            }
+                            aiModel = config.optString("model", "");
+                            String provider = config.optString("label",
+                                    config.optString("provider"));
+                            boolean ready = config.optBoolean("enabled", false);
+                            aiState.setText((ready ? "" : "no key yet  -  ") + provider
+                                    + "  -  " + aiModel
+                                    + (aiControl ? "  -  can act" : "  -  chat only")
+                                    + (aiToken.isEmpty() ? "" : "  -  linked"));
+                            if (!ready) {
+                                aiLog("The PC has no AI key yet. On the PC run: ai key openai sk-..."
+                                        + " (or switch to Ollama, which needs no key).", WARN);
+                            }
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            aiLog("AI status failed: " + e.getMessage(), WARN);
+                        }
+                    });
+                }
+            }
+        }, "pcauto-ai-status").start();
+    }
+
+    private void aiSend() {
+        final String text = aiInput.getText().toString().trim();
+        if (text.isEmpty()) {
+            return;
+        }
+        if (!ws.isOpen()) {
+            toast("connect first");
+            return;
+        }
+        aiInput.setText("");
+        aiLog("you: " + text, ACCENT);
+        final JSONObject body = new JSONObject();
+        try {
+            body.put("text", text);
+            body.put("control", aiControl);
+        } catch (JSONException ignored) {
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final JSONObject result = Api.postJson(
+                            "http://" + host + ":" + port + "/api/ai/chat", aiToken(),
+                            body.toString());
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            org.json.JSONArray actions = result.optJSONArray("actions");
+                            if (actions != null) {
+                                for (int i = 0; i < actions.length(); i++) {
+                                    JSONObject action = actions.optJSONObject(i);
+                                    if (action == null) {
+                                        continue;
+                                    }
+                                    JSONObject outcome = action.optJSONObject("result");
+                                    boolean ok = outcome == null || outcome.optBoolean("ok", true);
+                                    aiLog("  " + action.optString("tool") + ": "
+                                            + (ok ? "done" : outcome.optString("error", "failed")),
+                                            ok ? MUTED : ERROR);
+                                }
+                            }
+                            aiLog("ai: " + result.optString("reply", "(no reply)"), TEXT);
+                            aiModel = result.optString("model", aiModel);
+                            refreshAiState();
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            aiLog("AI failed: " + e.getMessage(), ERROR);
+                        }
+                    });
+                }
+            }
+        }, "pcauto-ai-chat").start();
+    }
+
+    private void aiModelDialog() {
+        if (host.isEmpty()) {
+            toast("connect to the PC first");
+            return;
+        }
+        final EditText input = new EditText(this);
+        input.setHint("model, e.g. gpt-4o-mini");
+        input.setText(aiModel);
+        input.setTextColor(TEXT);
+        new AlertDialog.Builder(this)
+                .setTitle("AI model on the PC")
+                .setMessage("The model runs on the PC. You can also run: ai model <name>")
+                .setView(input)
+                .setPositiveButton("Save", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        final String model = input.getText().toString().trim();
+                        if (model.isEmpty()) {
+                            return;
+                        }
+                        new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    JSONObject body = new JSONObject();
+                                    body.put("model", model);
+                                    Api.postJson("http://" + host + ":" + port + "/api/ai/config",
+                                            aiToken(), body.toString());
+                                    ui.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            aiModel = model;
+                                            refreshAiState();
+                                            aiLog("model set to " + model, OK);
+                                        }
+                                    });
+                                } catch (final Exception e) {
+                                    ui.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            aiLog("cannot set the model: " + e.getMessage(), ERROR);
+                                        }
+                                    });
+                                }
+                            }
+                        }, "pcauto-ai-model").start();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void aiLinkDialog(String prefilledCode) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+
+        final EditText codeField = new EditText(this);
+        codeField.setHint("6-character link code");
+        codeField.setText(prefilledCode);
+        codeField.setTextColor(TEXT);
+        codeField.setInputType(InputType.TYPE_CLASS_TEXT);
+        box.addView(codeField);
+
+        final EditText passwordField = new EditText(this);
+        passwordField.setHint("password (only if the link has one)");
+        passwordField.setTextColor(TEXT);
+        passwordField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(passwordField);
+
+        TextView hint = new TextView(this);
+        hint.setTextColor(MUTED);
+        hint.setTextSize(11);
+        hint.setText("On the PC: ai link mypassword 30  ->  shows a code and a QR.\n"
+                + "Scanning that QR with the phone camera opens this app already linked.");
+        box.addView(hint);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Link this phone to the PC's AI")
+                .setView(box)
+                .setPositiveButton("Link", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        redeemAi(codeField.getText().toString().trim(),
+                                passwordField.getText().toString());
+                    }
+                })
+                .setNeutralButton("PC settings", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        aiModelDialog();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void redeemAi(final String code, final String password) {
+        if (code.isEmpty()) {
+            toast("enter the link code");
+            return;
+        }
+        if (host.isEmpty()) {
+            toast("enter the PC address first");
+            return;
+        }
+        final String base = "http://" + host + ":" + port;
+        aiLog("linking with code " + code + "...", MUTED);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("code", code);
+                    body.put("password", password == null ? "" : password);
+                    final JSONObject result = Api.postJson(base + "/api/ai/redeem", null,
+                            body.toString());
+                    aiToken = result.optString("token", "");
+                    prefs.edit().putString("ai_token", aiToken).apply();
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            aiLog("linked to " + result.optString("device", "the PC")
+                                    + " (" + result.optString("scope", "control") + ")", OK);
+                            setStatus("AI linked", OK);
+                            refreshAiState();
+                            aiStatus();
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            String message = e.getMessage() == null ? "link failed" : e.getMessage();
+                            aiLog("link failed: " + message, ERROR);
+                            if (message.contains("password")) {
+                                aiLinkDialog(code);
+                            }
+                        }
+                    });
+                }
+            }
+        }, "pcauto-ai-link").start();
+    }
+
+    private void handleDeepLink(Intent intent) {
+        Uri data = intent == null ? null : intent.getData();
+        if (data == null || !"pcauto".equals(data.getScheme())) {
+            return;
+        }
+        String linkHost = data.getQueryParameter("host");
+        String linkPort = data.getQueryParameter("port");
+        String code = data.getQueryParameter("code");
+        boolean needsPassword = "1".equals(data.getQueryParameter("password"));
+        if (linkHost != null && !linkHost.isEmpty()) {
+            hostInput.setText(linkHost + ":"
+                    + (linkPort == null || linkPort.isEmpty() ? "8765" : linkPort));
+        }
+        if (code == null || code.isEmpty()) {
+            return;
+        }
+        showPanel(PANEL_AI);
+        aiLog("QR link received: " + code, ACCENT);
+        if (needsPassword) {
+            aiLinkDialog(code);
+        } else {
+            redeemAi(code, "");
+        }
+    }
+
+    private void showCrashLog() {
+        String text = App.read(this);
+        if (text.trim().isEmpty()) {
+            toast("no crashes recorded");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Crash log")
+                .setMessage(text.length() > 4000 ? text.substring(0, 4000) : text)
+                .setPositiveButton("Send", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        Intent send = new Intent(Intent.ACTION_SEND);
+                        send.setType("text/plain");
+                        send.putExtra(Intent.EXTRA_SUBJECT, "PC Auto crash log");
+                        send.putExtra(Intent.EXTRA_TEXT, App.read(MainActivity.this));
+                        try {
+                            startActivity(Intent.createChooser(send, "Send the crash log"));
+                        } catch (Exception e) {
+                            toast("no app to send it with");
+                        }
+                    }
+                })
+                .setNeutralButton("Clear", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        App.clear(MainActivity.this);
+                        toast("crash log cleared");
+                    }
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
     // ------------------------------------------------------------------ uploads
     private void pickFile() {
         if (!ws.isOpen()) {
@@ -1735,12 +2292,35 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------ helpers
-    private void setStatus(String text, int colour) {
-        statusLabel.setText(text);
-        statusLabel.setTextColor(colour);
+    /** Run on the UI thread, immediately when already there. */
+    private void onUi(Runnable action) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run();
+        } else {
+            ui.post(action);
+        }
     }
 
-    private void log(String text, int colour) {
+    private void setStatus(final String text, final int colour) {
+        onUi(new Runnable() {
+            @Override
+            public void run() {
+                statusLabel.setText(text);
+                statusLabel.setTextColor(colour);
+            }
+        });
+    }
+
+    private void log(final String text, final int colour) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    log(text, colour);
+                }
+            });
+            return;
+        }
         if (TextUtils.isEmpty(text)) {
             return;
         }
@@ -1764,7 +2344,15 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void toast(String text) {
-        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+    private void toast(final String text) {
+        onUi(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Toast.makeText(MainActivity.this, text, Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
     }
 }

@@ -17,8 +17,9 @@ import javax.net.ssl.SSLSocketFactory;
  * Minimal RFC 6455 WebSocket client.
  *
  * The Android framework has no WebSocket implementation and PC Auto ships
- * without AndroidX/OkHttp, so the ~250 lines here replace a 1.5 MB dependency.
- * Supports text, binary, ping/pong and close frames; PC Auto never fragments.
+ * without AndroidX/OkHttp, so the ~300 lines here replace a 1.5 MB dependency.
+ * Fragmented messages are reassembled, and the reader thread swallows every
+ * throwable: an uncaught exception there used to kill the whole app.
  */
 public final class WsClient {
 
@@ -33,16 +34,18 @@ public final class WsClient {
     }
 
     private static final Charset UTF8 = Charset.forName("UTF-8");
+    private static final int OP_CONT = 0x0;
     private static final int OP_TEXT = 0x1;
     private static final int OP_BINARY = 0x2;
     private static final int OP_CLOSE = 0x8;
     private static final int OP_PING = 0x9;
     private static final int OP_PONG = 0xA;
+    private static final int MAX_MESSAGE = 16 * 1024 * 1024;
 
-    private Socket socket;
-    private InputStream input;
-    private OutputStream output;
-    private Listener listener;
+    private volatile Socket socket;
+    private volatile InputStream input;
+    private volatile OutputStream output;
+    private volatile Listener listener;
     private volatile boolean open;
     private final Object writeLock = new Object();
     private final SecureRandom random = new SecureRandom();
@@ -57,9 +60,11 @@ public final class WsClient {
         plain.connect(new InetSocketAddress(host, port), 10000);
         plain.setTcpNoDelay(true);
         socket = plain;
-        input = plain.getInputStream();
-        output = plain.getOutputStream();
-        handshake(host, port, path);
+        InputStream in = plain.getInputStream();
+        OutputStream out = plain.getOutputStream();
+        input = in;
+        output = out;
+        handshake(in, out, host, port, path);
         open = true;
         Thread reader = new Thread(new Runnable() {
             @Override
@@ -69,9 +74,16 @@ public final class WsClient {
         }, "pcauto-ws");
         reader.setDaemon(true);
         reader.start();
+        if (listener != null) {
+            try {
+                listener.onOpen();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
-    private void handshake(String host, int port, String path) throws IOException {
+    private void handshake(InputStream in, OutputStream out, String host, int port, String path)
+            throws IOException {
         byte[] nonce = new byte[16];
         random.nextBytes(nonce);
         String key = Base64.encodeToString(nonce, Base64.NO_WRAP);
@@ -82,25 +94,25 @@ public final class WsClient {
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Key: " + key + "\r\n"
                 + "Sec-WebSocket-Version: 13\r\n"
-                + "User-Agent: PCAuto-Android/1.0\r\n\r\n";
-        output.write(request.getBytes(UTF8));
-        output.flush();
-        String status = readLine();
+                + "User-Agent: PCAuto-Android/1.2\r\n\r\n";
+        out.write(request.getBytes(UTF8));
+        out.flush();
+        String status = readLine(in);
         if (status == null || !status.contains("101")) {
             throw new IOException("handshake rejected: " + status);
         }
         while (true) {
-            String line = readLine();
+            String line = readLine(in);
             if (line == null || line.isEmpty()) {
                 break;
             }
         }
     }
 
-    private String readLine() throws IOException {
+    private String readLine(InputStream in) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        int b;
-        while ((b = input.read()) >= 0) {
+        int b = -1;
+        while ((b = in.read()) >= 0) {
             if (b == '\n') {
                 break;
             }
@@ -119,34 +131,44 @@ public final class WsClient {
 
     private void readLoop() {
         String reason = "connection closed";
+        InputStream in = input;
         try {
-            while (open) {
-                int b0 = input.read();
+            ByteArrayOutputStream fragments = null;
+            int fragmentOpcode = 0;
+            while (open && in != null) {
+                int b0 = in.read();
                 if (b0 < 0) {
+                    reason = "PC closed the connection";
                     break;
                 }
-                int b1 = input.read();
+                int b1 = in.read();
                 if (b1 < 0) {
+                    reason = "PC closed the connection";
                     break;
                 }
+                boolean fin = (b0 & 0x80) != 0;
                 int opcode = b0 & 0x0F;
                 boolean masked = (b1 & 0x80) != 0;
                 long length = b1 & 0x7F;
                 if (length == 126) {
-                    length = ((long) readByte() << 8) | readByte();
+                    length = ((long) readByte(in) << 8) | readByte(in);
                 } else if (length == 127) {
                     length = 0;
                     for (int i = 0; i < 8; i++) {
-                        length = (length << 8) | readByte();
+                        length = (length << 8) | readByte(in);
                     }
+                }
+                if (length < 0 || length > MAX_MESSAGE) {
+                    reason = "frame too large (" + length + " bytes)";
+                    break;
                 }
                 byte[] mask = null;
                 if (masked) {
                     mask = new byte[4];
-                    readFully(mask, 4);
+                    readFully(in, mask, 4);
                 }
-                byte[] payload = new byte[(int) Math.min(length, 8 * 1024 * 1024)];
-                readFully(payload, payload.length);
+                byte[] payload = new byte[(int) length];
+                readFully(in, payload, payload.length);
                 if (mask != null) {
                     for (int i = 0; i < payload.length; i++) {
                         payload[i] = (byte) (payload[i] ^ mask[i % 4]);
@@ -163,33 +185,70 @@ public final class WsClient {
                 if (opcode == OP_PONG) {
                     continue;
                 }
-                if (opcode == OP_TEXT) {
-                    listener.onText(new String(payload, UTF8));
-                } else if (opcode == OP_BINARY) {
-                    listener.onBinary(payload);
+                if (opcode == OP_TEXT || opcode == OP_BINARY) {
+                    if (!fin) {
+                        fragments = new ByteArrayOutputStream(Math.max(64, payload.length * 2));
+                        fragmentOpcode = opcode;
+                        fragments.write(payload);
+                        continue;
+                    }
+                    deliver(opcode, payload);
+                    continue;
+                }
+                if (opcode == OP_CONT && fragments != null) {
+                    fragments.write(payload);
+                    if (fin) {
+                        byte[] whole = fragments.toByteArray();
+                        fragments = null;
+                        deliver(fragmentOpcode, whole);
+                    }
                 }
             }
         } catch (IOException e) {
             reason = e.getMessage() == null ? e.toString() : e.getMessage();
+        } catch (Throwable t) {
+            reason = "reader error: " + t;
         } finally {
             open = false;
-            listener.onClosed(reason);
             closeQuietly();
+            Listener current = listener;
+            if (current != null) {
+                try {
+                    current.onClosed(reason);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
-    private int readByte() throws IOException {
-        int value = input.read();
+    private void deliver(int opcode, byte[] payload) {
+        Listener current = listener;
+        if (current == null) {
+            return;
+        }
+        try {
+            if (opcode == OP_TEXT) {
+                current.onText(new String(payload, UTF8));
+            } else {
+                current.onBinary(payload);
+            }
+        } catch (Throwable ignored) {
+            // A listener bug must not take the connection (or the app) down.
+        }
+    }
+
+    private int readByte(InputStream in) throws IOException {
+        int value = in.read();
         if (value < 0) {
             throw new IOException("unexpected end of stream");
         }
         return value;
     }
 
-    private void readFully(byte[] target, int length) throws IOException {
+    private void readFully(InputStream in, byte[] target, int length) throws IOException {
         int offset = 0;
         while (offset < length) {
-            int read = input.read(target, offset, length - offset);
+            int read = in.read(target, offset, length - offset);
             if (read < 0) {
                 throw new IOException("unexpected end of stream");
             }
@@ -206,7 +265,8 @@ public final class WsClient {
     }
 
     private void sendFrame(int opcode, byte[] payload) {
-        if (output == null) {
+        OutputStream out = output;
+        if (out == null) {
             return;
         }
         try {
@@ -233,32 +293,31 @@ public final class WsClient {
                 masked[i] = (byte) (payload[i] ^ mask[i % 4]);
             }
             synchronized (writeLock) {
-                output.write(frame.toByteArray());
-                output.write(masked);
-                output.flush();
+                out.write(frame.toByteArray());
+                out.write(masked);
+                out.flush();
             }
-        } catch (IOException ignored) {
+        } catch (Throwable ignored) {
             open = false;
         }
     }
 
     public void close() {
         open = false;
-        if (output != null) {
-            sendFrame(OP_CLOSE, new byte[]{0x03, (byte) 0xE8});
-        }
+        sendFrame(OP_CLOSE, new byte[]{0x03, (byte) 0xE8});
         closeQuietly();
     }
 
     private void closeQuietly() {
-        try {
-            if (socket != null) {
-                socket.close();
-            }
-        } catch (IOException ignored) {
-        }
+        Socket current = socket;
         socket = null;
         input = null;
         output = null;
+        try {
+            if (current != null) {
+                current.close();
+            }
+        } catch (IOException ignored) {
+        }
     }
 }

@@ -55,6 +55,14 @@ def ascii_art(text: str) -> str:
     return "\n".join([quiet, quiet, *("  " + row + "  " for row in rows), quiet, quiet])
 
 
+def ai_link_url(host: str, port: int, code: str, password: bool = False) -> str:
+    """Deep link the phone app handles: pcauto://ai?host=..&port=..&code=.."""
+    query = f"host={host}&port={port}&code={code}"
+    if password:
+        query += "&password=1"
+    return f"pcauto://ai?{query}"
+
+
 def pair_url(scheme: str, host: str, port: int, code: str = "", token: str = "") -> str:
     """The URL the phone should open/scan; the app understands both hints."""
     query = []

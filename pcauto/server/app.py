@@ -43,8 +43,11 @@ from pcauto import __version__
 from pcauto.config import Config
 from pcauto.core.actions import Action, parse_actions
 from pcauto.core.asr import StreamingTranscriber, Transcriber
+from pcauto.core import ai as ai_mod
+from pcauto.core import links as links_mod
 from pcauto.core import power as power_mod
 from pcauto.core import qr as qr_mod
+from pcauto.core.plugins import PluginRegistry
 from pcauto.core import update as update_mod
 from pcauto.core.camera import BOUNDARY, PhoneCamera
 from pcauto.core.capture import FrameStream, ScreenCapture, encode_jpeg
@@ -84,6 +87,32 @@ class Runtime:
         self.beacon = None
         self.update_cache = config.uploads / "updates"
 
+        self.ai = ai_mod.AIConfig.load()
+        self.plugins = PluginRegistry(runtime=self, allow_shell=bool(config.allow_shell))
+        self.links = links_mod.LinkStore()
+        self.ai_sessions: dict[str, ai_mod.AISession] = {}
+        self.ai_started = time.time()
+
+    # ------------------------------------------------------------------ AI
+    def ai_session(self, client: str) -> ai_mod.AISession:
+        session = self.ai_sessions.get(client)
+        if session is None:
+            session = ai_mod.AISession(self.ai, plugins=self.plugins)
+            self.ai_sessions[client] = session
+        session.config = self.ai
+        session.plugins = self.plugins
+        return session
+
+    def ai_chat(self, text: str, client: str = "local", control: bool | None = None,
+                reset: bool = False) -> dict:
+        session = self.ai_session(client)
+        if reset:
+            session.reset()
+        result = session.ask(text, allow_control=control,
+                             on_action=lambda action: hub_emit_action(self, action))
+        result["client"] = client
+        return result
+
     def submit_prompt(self, text: str, mode: str = "auto", source: str = "prompt") -> dict:
         text = (text or "").strip()
         if not text:
@@ -115,6 +144,15 @@ class Runtime:
         content = path.read_text(encoding="utf-8", errors="replace")
         task = self.agent.submit(content.strip() or goal, source="prompt")
         return {"task_id": task.task_id, "kind": "text"}
+
+
+def hub_emit_action(runtime: "Runtime", action: dict) -> None:
+    """Show AI tool calls in the desktop console and on connected phones."""
+    tool = action.get("tool", "?")
+    result = action.get("result") or {}
+    ok = bool(result.get("ok", True)) if isinstance(result, dict) else True
+    text = f"AI {tool}: {'ok' if ok else 'failed'}"
+    runtime.hub.emit(msg(E_LOG, level="info" if ok else "warn", text=text))
 
 
 def _extract_token(authorization: str | None, token: str | None) -> str:
@@ -304,6 +342,202 @@ def create_app(runtime: Runtime) -> FastAPI:
         return StreamingResponse(runtime.camera.mjpeg_chunks(),
                                  media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
                                  headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    # --------------------------------------------------------------------- AI
+    def _ai_status() -> dict:
+        return {
+            "config": runtime.ai.public(),
+            "providers": [{"name": name, "label": preset["label"],
+                           "needs_key": preset["needs_key"], "docs": preset["docs"]}
+                          for name, preset in ai_mod.PROVIDERS.items()],
+            "plugins": runtime.plugins.list(),
+            "links": runtime.links.list(),
+            "sessions": len(runtime.ai_sessions),
+            "enabled": runtime.ai.enabled,
+            "allow_shell": bool(config.allow_shell),
+        }
+
+    @app.get("/api/ai")
+    async def ai_status(_token: str = Depends(require_token)) -> dict:
+        return _ai_status()
+
+    @app.post("/api/ai/config")
+    async def ai_config(payload: dict, _token: str = Depends(require_token)) -> dict:
+        """Set the provider, model, key or the control switch. The key is write-only."""
+        try:
+            runtime.ai.update(payload)
+        except ai_mod.AIError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        runtime.ai.save()
+        runtime.ai_sessions.clear()
+        hub.emit(msg(E_LOG, level="info",
+                     text=f"AI configured: {runtime.ai.provider} / {runtime.ai.model or 'default'}"))
+        return _ai_status()
+
+    @app.post("/api/ai/test")
+    async def ai_test(_token: str = Depends(require_token)) -> dict:
+        try:
+            return await asyncio.to_thread(ai_mod.test_provider, runtime.ai)
+        except ai_mod.AIError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+    @app.post("/api/ai/chat")
+    async def ai_chat(payload: dict, token: str = Depends(require_token)) -> dict:
+        """Talk to the AI. It can run tools on this PC unless control is off."""
+        text = str(payload.get("text", "")).strip()
+        if not text:
+            raise HTTPException(400, "empty message")
+        scope = hub.scope_of(token)
+        control = payload.get("control")
+        if scope == "ai" and not runtime.ai.allow_control:
+            control = False
+        if scope == "ai" and not _link_allows_control(token):
+            control = False
+        try:
+            result = await asyncio.to_thread(runtime.ai_chat, text, token[:12],
+                                             None if control is None else bool(control),
+                                             bool(payload.get("reset")))
+        except ai_mod.AIError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        except Exception as exc:
+            log.exception("ai chat failed")
+            raise HTTPException(500, f"AI failed: {exc}") from exc
+        hub.emit(msg(E_LOG, level="info", text=f"AI: {result['reply'][:200]}"))
+        return result
+
+    @app.post("/api/ai/reset")
+    async def ai_reset(payload: dict, token: str = Depends(require_token)) -> dict:
+        runtime.ai_session(token[:12]).reset()
+        return {"ok": True}
+
+    @app.post("/api/ai/link")
+    async def ai_link(payload: dict, _token: str = Depends(require_token)) -> dict:
+        """Create a link for the phone: code, password-protected URL and QR."""
+        password = str(payload.get("password", "") or "")
+        scope = str(payload.get("scope", "control"))
+        ttl = int(payload.get("ttl", 0) or 0)
+        name = str(payload.get("name", "phone"))
+        addresses = config.lan_addresses() or ["127.0.0.1"]
+        host = addresses[0]
+        record = runtime.links.create(name=name, scope=scope, password=password, ttl_seconds=ttl)
+        deep = qr_mod.ai_link_url(host, config.port, record["code"], password=bool(password))
+        web = f"http://{host}:{config.port}/ai/link?code={record['code']}"
+        record["deep_link"] = deep
+        record["web_link"] = web
+        record["qr_png"] = _qr_data_url(deep)
+        record["web_qr_png"] = _qr_data_url(web)
+        return record
+
+    @app.get("/api/ai/links")
+    async def ai_links(_token: str = Depends(require_token)) -> dict:
+        return {"links": runtime.links.list()}
+
+    @app.delete("/api/ai/link/{code}")
+    async def ai_link_revoke(code: str, _token: str = Depends(require_token)) -> dict:
+        return {"ok": runtime.links.revoke(code)}
+
+    @app.post("/api/ai/redeem")
+    async def ai_redeem(payload: dict) -> dict:
+        """Exchange a link code (and password) for a token. No prior auth needed."""
+        code = str(payload.get("code", "")).strip()
+        password = str(payload.get("password", "") or "")
+        try:
+            result = runtime.links.redeem(code, password)
+        except links_mod.LinkError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        hub.issue_token(f"ai-link:{result['name']}", scope="ai", token=result["token"])
+        return {**result, "device": config.device_name, "port": config.port,
+                "ws": "/ws/remote"}
+
+    @app.get("/api/ai/link/{code}/qr.png")
+    async def ai_link_qr(code: str, scale: int = Query(default=6, ge=1, le=20)) -> Response:
+        if not qr_mod.available():
+            raise HTTPException(501, "QR support needs the 'segno' package")
+        record = runtime.links.links.get(code.strip().lower())
+        if not record:
+            raise HTTPException(404, "unknown link code")
+        addresses = config.lan_addresses() or ["127.0.0.1"]
+        target = qr_mod.ai_link_url(addresses[0], config.port, record["code"],
+                                    password=bool(record.get("password_hash")))
+        return Response(content=qr_mod.png(target, scale=scale), media_type="image/png",
+                        headers={"Cache-Control": "no-store"})
+
+    @app.get("/ai/link", response_class=HTMLResponse)
+    async def ai_link_page(code: str = Query(default="")) -> str:
+        """Password-protected page: enter the password, get linked."""
+        return _link_page(code, error="", token="")
+
+    @app.post("/ai/link", response_class=HTMLResponse)
+    async def ai_link_submit(code: str = Query(default=""), password: str = Query(default="")) -> str:
+        try:
+            result = runtime.links.redeem(code, password)
+        except links_mod.LinkError as exc:
+            return _link_page(code, error=str(exc), token="")
+        hub.issue_token(f"ai-web:{result['name']}", scope="ai", token=result["token"])
+        addresses = config.lan_addresses() or ["127.0.0.1"]
+        return _link_page(code, error="", token=result["token"],
+                          deep=qr_mod.ai_link_url(addresses[0], config.port, result["code"]))
+
+    @app.get("/api/ai/plugins")
+    async def ai_plugins(_token: str = Depends(require_token)) -> dict:
+        return {"plugins": runtime.plugins.list(), "schema": runtime.plugins.schema()}
+
+    @app.post("/api/ai/plugins/{name}")
+    async def ai_plugin_toggle(name: str, payload: dict, _token: str = Depends(require_token)) -> dict:
+        enabled = runtime.plugins.set_enabled(name, bool(payload.get("enabled", True)))
+        return {"ok": True, "name": name, "enabled": enabled,
+                "plugins": runtime.plugins.list()}
+
+    @app.get("/api/ai/chat/history")
+    async def ai_history(token: str = Depends(require_token)) -> dict:
+        session = runtime.ai_session(token[:12])
+        return {"messages": session.history[-40:]}
+
+    def _link_allows_control(token: str) -> bool:
+        for code, record in runtime.links.links.items():
+            if record.get("token") == token:
+                return str(record.get("scope", "control")) == "control"
+        return True
+
+    def _qr_data_url(text: str) -> str:
+        if not qr_mod.available():
+            return ""
+        import base64
+
+        return "data:image/png;base64," + base64.b64encode(qr_mod.png(text, scale=5)).decode()
+
+    def _link_page(code: str, error: str, token: str, deep: str = "") -> str:
+        addresses = config.lan_addresses() or ["127.0.0.1"]
+        safe_code = (code or "").replace("<", "").replace(">", "")
+        if token:
+            body = f"""<h1>Linked</h1>
+      <p>PC Auto AI access is open in this browser.</p>
+      <p class="mono">token: {token}</p>
+      <p><a class="button" href="pcauto://ai?host={addresses[0]}&port={config.port}&code={safe_code}">
+        Open the PC Auto app</a></p>
+      <p class="muted">Keep this tab: the token is the password for the AI.</p>"""
+        else:
+            body = f"""<h1>PC Auto AI link</h1>
+      <p>Code <span class="mono">{safe_code}</span> needs a password.</p>
+      <form method="post" action="/ai/link?code={safe_code}">
+        <input type="password" name="password" placeholder="link password" autofocus>
+        <button class="button" type="submit">Link</button>
+      </form>
+      <p class="error">{error}</p>"""
+        return f"""<!doctype html><html><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>PC Auto AI link</title>
+    <style>
+      body{{background:#0b0d10;color:#e6e8eb;font:15px/1.5 system-ui,sans-serif;margin:0;padding:32px}}
+      h1{{font-size:20px;margin:0 0 16px}} p{{margin:8px 0}}
+      .mono{{font-family:ui-monospace,monospace;background:#12151a;padding:6px 8px;border-radius:6px;
+             display:inline-block;word-break:break-all}}
+      input{{background:#12151a;border:1px solid #2f3640;color:#e6e8eb;padding:10px;border-radius:8px;
+             width:min(320px,100%)}}
+      .button{{background:#4fc3f7;color:#04121a;border:0;padding:10px 16px;border-radius:8px;
+               font-weight:600;text-decoration:none;display:inline-block;margin-top:12px;cursor:pointer}}
+      .muted{{color:#8b949e}} .error{{color:#ff6b6b;min-height:1.2em}}
+    </style></head><body>{body}</body></html>"""
 
     # -------------------------------------------------------------- pairing QR
     @app.get("/api/qr.png")

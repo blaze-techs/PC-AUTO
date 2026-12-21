@@ -38,6 +38,8 @@ class Hub:
         self._attempts: deque[float] = deque(maxlen=40)
         self.frames_sent = 0
         self.bytes_sent = 0
+        self.frames_dropped = 0
+        self._frame_pending = False
         self.last_meta: dict = {}
         self.started = time.time()
 
@@ -60,11 +62,19 @@ class Hub:
         if not hmac.compare_digest(str(code).strip(), str(self.pairing_code)):
             raise PairingError("wrong pairing code")
         token = secrets.token_urlsafe(32)
-        self.tokens[token] = {"client": client, "created": now,
+        self.tokens[token] = {"client": client, "created": now, "scope": "remote",
                               "device": self.config.device_name}
         self.config.save_tokens(self.tokens)
         log.info("paired new client: %s", client)
         return token
+
+    def issue_token(self, client: str, scope: str = "ai", token: str | None = None) -> str:
+        """Register an AI link token so it works like any other credential."""
+        value = token or secrets.token_urlsafe(32)
+        self.tokens[value] = {"client": client, "created": time.time(), "scope": scope,
+                              "device": self.config.device_name}
+        self.config.save_tokens(self.tokens)
+        return value
 
     def revoke(self, token: str) -> bool:
         if token in self.tokens:
@@ -73,10 +83,24 @@ class Hub:
             return True
         return False
 
-    def auth(self, token: str | None) -> bool:
+    def auth(self, token: str | None, scope: str | None = None) -> bool:
         if not token:
             return False
-        return any(hmac.compare_digest(token, known) for known in self.tokens)
+        for known, record in self.tokens.items():
+            if hmac.compare_digest(token, known):
+                if scope is None:
+                    return True
+                granted = str((record or {}).get("scope") or "remote")
+                return scope in {granted, "remote"}
+        return False
+
+    def scope_of(self, token: str | None) -> str:
+        if not token:
+            return ""
+        for known, record in self.tokens.items():
+            if hmac.compare_digest(token, known):
+                return str((record or {}).get("scope") or "remote")
+        return ""
 
     def rotate_code(self) -> str:
         if not self.config.pairing_code:
@@ -116,10 +140,18 @@ class Hub:
         self.last_meta = meta
         payload = encode_frame(meta.get("seq", self.frames_sent), meta.get("w", 0), meta.get("h", 0),
                                meta.get("quality", 0), jpeg, meta.get("mode", "key"))
+        if self._frame_pending:
+            # The previous frame is still being written to a slow client. Live
+            # video should drop frames, not queue them: queuing here is what
+            # used to pile up megabytes per second when a phone lagged behind.
+            self.frames_dropped += 1
+            return
+        self._frame_pending = True
         try:
-            asyncio.run_coroutine_threadsafe(self._send_binary(payload), self.loop)
+            future = asyncio.run_coroutine_threadsafe(self._send_binary(payload), self.loop)
+            future.add_done_callback(lambda _f: setattr(self, "_frame_pending", False))
         except RuntimeError:
-            pass
+            self._frame_pending = False
 
     async def _send_binary(self, payload: bytes) -> None:
         dead = []
@@ -145,6 +177,7 @@ class Hub:
             "remotes": len(self.remotes),
             "desktops": len(self.desktops),
             "frames_sent": self.frames_sent,
+            "frames_dropped": self.frames_dropped,
             "megabytes": round(self.bytes_sent / 1_048_576, 2),
             "uptime_s": round(time.time() - self.started, 1),
             "paired_devices": len(self.tokens),

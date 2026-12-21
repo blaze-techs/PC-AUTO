@@ -57,6 +57,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model", default=None, help="vision model name (OpenAI compatible)")
     parser.add_argument("--base-url", default=None, help="LLM base URL, e.g. http://localhost:11434/v1")
     parser.add_argument("--code", default=None, help="fixed pairing code")
+    parser.add_argument("--allow-shell", action="store_true",
+                        help="let AI plugins run local commands")
     parser.add_argument("--no-update-check", dest="update_check", action="store_false",
                         help="skip the startup update check")
     parser.add_argument("--log-level", default="INFO")
@@ -78,6 +80,8 @@ def build_runtime(args: argparse.Namespace) -> tuple[Runtime, object, object]:
         config.quality = args.quality
     if args.code:
         config.pairing_code = args.code
+    if getattr(args, "allow_shell", False):
+        config.allow_shell = True
     if args.model:
         config.llm_model = args.model
     if args.base_url:

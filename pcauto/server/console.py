@@ -101,6 +101,20 @@ small{color:#8b949e}
         <button id="btnUpdateApply" class="primary">Update this PC</button>
         <button id="btnUpdatePush">Push to phones</button></div>
     </details>
+    <details id="aisection" open>
+      <summary>AI (chat + PC control)</summary>
+      <p id="aiinfo"><small>checking...</small></p>
+      <div class="row"><button id="btnAiLink" class="primary">Link phone / browser</button>
+        <button id="btnAiPlugins">Plugins</button></div>
+      <p id="ailinkinfo"><small></small></p>
+      <img id="aiqr" alt="AI link QR" class="hidden"
+           style="width:180px;image-rendering:pixelated;background:#fff;padding:6px;border-radius:6px">
+      <div id="aichat" style="max-height:220px;overflow:auto;background:#0d1117;border-radius:6px;
+           padding:6px;margin:6px 0;font-size:12px"></div>
+      <form id="aiform"><input id="aiprompt" placeholder="Talk to the AI, or tell it what to do">
+        <button class="primary">Ask</button></form>
+      <p id="aierr" class="error"></p>
+    </details>
     <details id="qrsection">
       <summary>Pair a phone (QR)</summary>
       <img id="qr" alt="pairing QR" style="width:220px;image-rendering:pixelated;background:#fff;padding:6px;border-radius:6px">
@@ -312,10 +326,67 @@ $('qr').src = '/api/qr.png?scale=6';
 $('qrinfo').innerHTML = '<small>scan with the PC Auto app</small>';
 refreshAnyDesk();
 refreshSpacedesk();
+refreshAi();
 refreshPower();
 refreshCamera();
 refreshUpdate();
 setInterval(() => { if (token) { refreshCamera(); refreshPower(); } }, 5000);
+
+async function refreshAi(){
+  const res = await fetch('/api/ai', {headers:{'Authorization':'Bearer ' + token}});
+  if (!res.ok) return;
+  const d = await res.json();
+  const c = d.config || {};
+  $('aiinfo').innerHTML = `<small>${c.enabled ? '' : 'no key yet &middot; '}${c.label} &middot; `
+    + `${c.model || '-'} &middot; control ${c.allow_control ? 'on' : 'off'} &middot; `
+    + `${(d.plugins || []).filter(p => p.enabled).length} plugins</small>`;
+}
+function aiSay(who, text, cls){
+  const line = document.createElement('div');
+  line.className = cls || '';
+  line.textContent = who + ': ' + text;
+  $('aichat').appendChild(line);
+  $('aichat').scrollTop = $('aichat').scrollHeight;
+}
+$('aiform').onsubmit = async (event) => {
+  event.preventDefault();
+  const text = $('aiprompt').value.trim();
+  if (!text) return;
+  $('aiprompt').value = '';
+  aiSay('you', text, 'user');
+  $('aierr').textContent = 'thinking...';
+  try {
+    const res = await fetch('/api/ai/chat', {method:'POST',
+      headers:{'Content-Type':'application/json','Authorization':'Bearer ' + token},
+      body: JSON.stringify({text, control: true})});
+    const d = await res.json();
+    if (!res.ok) { $('aierr').textContent = d.detail || 'AI failed'; return; }
+    (d.actions || []).forEach((a) => aiSay('tool', `${a.tool} -> `
+      + (a.result && a.result.ok === false ? (a.result.error || 'failed') : 'ok'), 'debug'));
+    aiSay('ai', d.reply);
+    $('aierr').textContent = '';
+    refreshAi();
+  } catch (e) { $('aierr').textContent = String(e); }
+};
+$('btnAiLink').onclick = async () => {
+  const password = prompt('Password for the link (leave empty for no password):', '') || '';
+  const res = await fetch('/api/ai/link', {method:'POST',
+    headers:{'Content-Type':'application/json','Authorization':'Bearer ' + token},
+    body: JSON.stringify({password, scope: 'control'})});
+  const d = await res.json();
+  if (!res.ok) { $('aierr').textContent = d.detail || 'cannot create a link'; return; }
+  $('ailinkinfo').innerHTML = `<small>code <b>${d.code}</b> &middot; `
+    + `<a href="${d.web_link}" target="_blank">open the protected link</a> &middot; `
+    + `phone link ${d.deep_link}</small>`;
+  if (d.qr_png) { $('aiqr').src = d.qr_png; $('aiqr').classList.remove('hidden'); }
+};
+$('btnAiPlugins').onclick = async () => {
+  const res = await fetch('/api/ai/plugins', {headers:{'Authorization':'Bearer ' + token}});
+  const d = await res.json();
+  const names = (d.plugins || []).map(p => `${p.enabled ? '[on]' : '[off]'} ${p.name}`).join(', ');
+  $('aierr').textContent = names || 'no plugins';
+};
+
 if (token) connect();
 </script></body></html>
 """

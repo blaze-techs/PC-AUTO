@@ -23,10 +23,33 @@ browser console implement the same contract.
 | GET | `/api/remote/anydesk` | token | `{installed, id, version, running}` |
 | POST | `/api/remote/anydesk` | token | `{action: start\|status, password?}` → `{id, password, ready}` |
 | GET | `/api/upload/{id}` | token | upload metadata |
+| GET | `/api/ai` | token | AI config (key masked), providers, plugins, links |
+| POST | `/api/ai/config` | token | `{provider?, model?, base_url?, api_key?, allow_control?}` |
+| POST | `/api/ai/test` | token | round-trip check → `{reply, model, ms}` |
+| POST | `/api/ai/chat` | token | `{text, control?, reset?}` → `{reply, actions, model}` |
+| POST | `/api/ai/reset` | token | clear this client's conversation |
+| GET | `/api/ai/chat/history` | token | last 40 messages for this client |
+| POST | `/api/ai/link` | token | `{password?, scope?, ttl?, name?}` → code + deep link + QR data URL |
+| GET | `/api/ai/links` | token | existing links (no tokens) |
+| DELETE | `/api/ai/link/{code}` | token | revoke |
+| GET | `/api/ai/link/{code}/qr.png` | no | QR PNG for a code |
+| POST | `/api/ai/redeem` | code (+password) | → `{token, scope, device, port}` |
+| GET/POST | `/ai/link` | code (+password) | password-protected HTML page that links a browser |
+| GET | `/api/ai/plugins` | token | tools + JSON schema sent to the model |
+| POST | `/api/ai/plugins/{name}` | token | `{enabled}` |
+
 | WS | `/ws/remote` | token | phone / browser |
 | WS | `/ws/desktop` | token | reserved for a detached desktop agent |
 
 Auth is `Authorization: Bearer <token>` or `?token=<token>` for WebSockets.
+
+## AI tokens
+
+`/api/pair` issues a token with scope `remote`, which can do everything.
+`/api/ai/redeem` issues scope `ai`, and the link record decides whether that
+token may act on the PC (`control`) or only chat (`chat`). The server strips
+`control: true` from a `chat` token before calling the model, so the phone
+cannot escalate by editing the request.
 
 ## WebSocket: client → PC
 

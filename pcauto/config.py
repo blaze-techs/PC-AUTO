@@ -57,6 +57,7 @@ class Config:
     tls_cert: str = ""
     tls_key: str = ""
     allow_lan: bool = True
+    allow_shell: bool = False
     device_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     device_name: str = field(default_factory=lambda: socket.gethostname())
     uploads_dir: str = ""
