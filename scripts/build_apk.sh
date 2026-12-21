@@ -65,7 +65,12 @@ echo "==> package"
 echo "==> zipalign"
 "$BT/zipalign" -f -p 4 "$BUILD/app-unsigned.apk" "$BUILD/app-aligned.apk"
 
-KEYSTORE="${PCAUTO_KEYSTORE:-$HOME/.pcauto/android-debug.keystore}"
+# One signing identity for every build, or an update cannot install over the
+# previous version (INSTALL_FAILED_UPDATE_INCOMPATIBLE). The key is a
+# self-signed debug cert with the public password "android"; it exists to keep
+# the signature stable, not to protect anything.
+KEYSTORE="${PCAUTO_KEYSTORE:-$ROOT/android/keystore/pcauto-debug.keystore}"
+EXPECTED_CERT="${PCAUTO_CERT_SHA256:-939464fae83e20393e2d731e1550f41d1ad8d31a721afd563943655140ba5618}"
 if [[ ! -f "$KEYSTORE" ]]; then
   echo "==> creating debug keystore at $KEYSTORE"
   mkdir -p "$(dirname "$KEYSTORE")"
@@ -80,7 +85,14 @@ echo "==> signing"
   --ks-key-alias androiddebugkey \
   --out "$DIST/PC-Auto.apk" \
   "$BUILD/app-aligned.apk"
-"$BT/apksigner" verify --print-certs "$DIST/PC-Auto.apk" | head -3
+CERT="$("$BT/apksigner" verify --print-certs "$DIST/PC-Auto.apk" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1)"
+echo "signer sha256: $CERT"
+if [[ "$CERT" != "$EXPECTED_CERT" ]]; then
+  echo "signing key changed: updates will not install over older builds"
+  echo "  expected $EXPECTED_CERT"
+  echo "  got      $CERT"
+  exit 1
+fi
 
 ls -lh "$DIST/PC-Auto.apk"
 echo "built $DIST/PC-Auto.apk"

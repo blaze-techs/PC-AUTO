@@ -20,6 +20,7 @@ android/local.properties
 android/build/
 android/app/build/
 *.keystore
+!android/keystore/pcauto-debug.keystore
 *.jks
 *.apk
 *.aab

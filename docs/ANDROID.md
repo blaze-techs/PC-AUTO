@@ -62,6 +62,16 @@ JAVA_HOME=$HOME/toolchain/jdk17 ./scripts/test_android.sh
 Compiles the app's real `Api`/`WsClient`/`AutoLink` and runs the pairing
 decisions plus a full protocol round trip against a live dry-run server.
 
+## Signing
+
+Every build signs with `android/keystore/pcauto-debug.keystore` (alias
+`androiddebugkey`, password `android`). It is committed on purpose: Android only
+installs an update over an existing app when the signing certificate matches, so
+one shared key keeps `PCAuto.exe`'s updater and a manual APK install working.
+The key protects nothing — it is a self-signed debug cert — and
+`scripts/build_apk.sh` fails the build if the certificate digest ever changes
+(`939464fa…5618`).
+
 ## Building
 
 ```bash

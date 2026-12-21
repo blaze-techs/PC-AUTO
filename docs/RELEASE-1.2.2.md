@@ -51,6 +51,23 @@ longer break the app silently.
 * The browser console logs `paired: admin access to 13 features` after pairing,
   instead of silently connecting.
 
+### The APK keeps one signing key
+
+The 1.2.2 APK is signed with the same certificate as 1.2.0 and 1.2.1, so it
+installs over them. That now holds for CI builds too: the key lives in
+`android/keystore/pcauto-debug.keystore` and `scripts/build_apk.sh` refuses to
+finish if the certificate digest changes. Without that, an APK built on a
+machine other than the one that signed 1.2.1 would fail to install with
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE`, and the in-app updater would download a
+file it could not install.
+
+### CI builds the APK again
+
+`android-actions/setup-android` was installing the retired `tools` SDK package,
+so `android-apk` failed on every run since 1.1.0 and the `release` job never
+executed. The job now uses the SDK that ships with the runner and installs
+`android-34` / `build-tools 34.0.0` only when they are missing.
+
 ## Upgrade
 
 Install `PC-Auto-1.2.2-android.apk` (versionCode 5) over 1.2.1, or replace
