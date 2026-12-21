@@ -220,7 +220,7 @@ class Console:
         if sub in {"status", "info", ""}:
             config = runtime.ai
             state = "ready" if config.enabled else "needs a key"
-            self._say(f"ai       {config.provider} / {config.model or '-'}  key {config.key_hint or 'none'}  ({state})")
+            self._say(f"ai       {config.provider} / {config.model or '-'}  key {config.masked_key() or 'none'}  ({state})")
             self._say(f"control  {'on' if config.allow_control else 'off'}   "
                       f"plugins {len(runtime.plugins.schema())} active of {len(runtime.plugins.names())}")
             links = runtime.links.list()
@@ -249,7 +249,7 @@ class Console:
             runtime.ai.api_key = args[2].strip()
             runtime.ai.save()
             runtime.ai_sessions.clear()
-            self._say(f"saved: {runtime.ai.provider} / {runtime.ai.model}  key {runtime.ai.key_hint}")
+            self._say(f"saved: {runtime.ai.provider} / {runtime.ai.model}  key {runtime.ai.masked_key()}")
             try:
                 result = ai_mod.test_provider(runtime.ai)
                 self._say(f"test: {result['reply'] or 'no reply'}  ({result['ms']} ms)")
@@ -263,6 +263,10 @@ class Console:
                 return True
             if sub == "provider":
                 runtime.ai.set_provider(args[1])
+                if len(args) > 2:
+                    runtime.ai.base_url = args[2]
+                    if len(args) > 3:
+                        runtime.ai.model = args[3]
             elif sub == "model":
                 runtime.ai.model = args[1]
             else:
@@ -301,7 +305,7 @@ class Console:
                       + (f"  expires in {minutes} min" if minutes else ""))
             self._say(f"phone deep link  {deep}")
             self._say(f"browser link     {web}")
-            self._say("scan or type the code in the app (AI tab -> Link)")
+            self._say("scan or type the code in the app (AI tab -> Share); the pairing code alone is already admin")
             for line in qr_mod.ascii_art(deep).splitlines():
                 self._say(line)
             return True

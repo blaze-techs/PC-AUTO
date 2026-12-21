@@ -188,8 +188,12 @@ class AIConfig:
             raise AIError(f"unknown provider {name!r}; try one of {', '.join(PROVIDERS)}")
         self.provider = name
         preset = PROVIDERS[name]
-        self.base_url = str(preset.get("base_url") or "")
-        self.model = str(preset.get("model") or "")
+        # `custom` and `ollama` have no default endpoint: keep whatever the user
+        # already configured instead of silently wiping it.
+        if preset.get("base_url"):
+            self.base_url = str(preset["base_url"])
+        if preset.get("model"):
+            self.model = str(preset["model"])
         self.apply_env()
 
     @property

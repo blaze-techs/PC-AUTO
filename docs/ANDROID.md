@@ -7,7 +7,8 @@ and newer. It has no third-party dependencies: no AndroidX, no OkHttp, no Gradle
 
 | Control | Behaviour |
 |---|---|
-| address + code → **Connect** | pairs (`POST /api/pair`) then opens `/ws/remote` |
+| address + code | pairs (`POST /api/pair`) and opens `/ws/remote` **by itself** once the code is complete — no button press, no second link step |
+| **Connect** | still there, for re-connecting or after editing the address |
 | preview | live JPEG frames; tap to click that point on the PC |
 | **Send** | sends the typed prompt |
 | **Mic** | streams 16 kHz PCM to the PC, which transcribes it |
@@ -16,15 +17,28 @@ and newer. It has no third-party dependencies: no AndroidX, no OkHttp, no Gradle
 | **Pause / Take over / STOP** | task control |
 | **Approve / Deny** | answers the approval dialog, also shown as a popup |
 | log pane | every step, warning and error, colour coded |
-| **AI** tab | chat with the PC's AI, tool-call log, **Control** on/off, **Model**, **Link**, **Clear** |
-| **Link** | enter the 6-character code (and password) printed by `ai link`, or scan its QR |
+| **AI** tab | chat with the PC's AI, tool-call log, **Control** on/off, **Model**, **Share**, **Clear** |
+| **Share** | optional: makes a link code (and password) for *another* phone or a browser |
 | **Tools → AI status / Crash log** | what the AI can do, and any crash the app recorded |
 
-The token is stored in `SharedPreferences`; use **Disconnect** or revoke it from
-the PC (`pcauto devices --revoke`) if the phone is lost.
+## One code, admin everywhere
 
-An AI link token is stored separately (`ai_token`) and is used for AI calls when
-present; it survives restarts and can be revoked on the PC with `ai revoke <code>`.
+The 6-digit code from `PCAuto.exe` is an **admin** token: `/api/pair` returns
+`scope: "admin"`, `admin: true` and the full capability list (`screen`, `input`,
+`files`, `camera`, `mic`, `power`, `gamepad`, `ai`, `ai_control`, `plugins`,
+`update`, `remote`, `devices`). Every tab uses that one token, so nothing in the
+app asks for a second credential. The header shows `connected (admin)` and the
+AI tab shows `ADMIN`.
+
+An admin token satisfies every scope check on the server. Link tokens made with
+**Share** (or `ai link`) keep their narrower `control` / `chat` scope and never
+override the pairing token: `MainActivity.aiToken()` prefers the admin token and
+only falls back to a link token when the phone is not paired.
+
+The token, the address and the code are stored in `SharedPreferences`. On the
+next launch the app reconnects with the token; if the token was revoked it pairs
+again with the saved code. Revoke from the PC with `pcauto devices --revoke` if
+the phone is lost.
 
 ## Linking with a QR code
 

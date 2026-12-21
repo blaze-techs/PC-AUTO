@@ -35,9 +35,9 @@ replicas of the two small Windows helpers the original concept relies on:
 
 ---
 
-**Download 1.2.0:** [Windows bundle](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.2.0/PC-Auto-1.2.0-win-x64.zip) ·
-[Android APK](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.2.0/PC-Auto-1.2.0-android.apk) ·
-[release notes](https://github.com/blaze-techs/PC-AUTO/releases/tag/v1.2.0)
+**Download 1.2.1:** [Windows bundle](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.2.1/PC-Auto-1.2.1-win-x64.zip) ·
+[Android APK](https://github.com/blaze-techs/PC-AUTO/releases/download/v1.2.1/PC-Auto-1.2.1-android.apk) ·
+[release notes](https://github.com/blaze-techs/PC-AUTO/releases/tag/v1.2.1)
 
 ## What you get
 
@@ -66,6 +66,11 @@ Need the full desktop, not a preview? Press **Full remote** and PC Auto starts
 AnyDesk, sets an unattended password and shows you the ID to connect to.
 
 ### The AI, and how to link it
+
+New in 1.2.1: the code `PCAuto.exe` prints is an **admin** credential. Type the
+IP and the code in the app and it links itself — every feature (screen, input,
+camera, mic, files, gamepad, power, updates, AI) is already available. No second
+link step.
 
 New in 1.2.0: PC Auto ships an assistant that can both **chat** and **act** on the
 PC. It runs inside `PCAuto.exe`, so the key never leaves your machine and the
@@ -110,7 +115,15 @@ prompt: in `confirm` mode the PC asks before anything destructive, and
 | `power` | sleep, hibernate, shutdown, restart, lock, logoff, cancel — destructive ones need `confirm` and are refused in dry/strict mode |
 | `screenshot`, `camera_snapshot`, `pc_status` | look at the screen or the phone camera, report state |
 
-**3. Link the phone (or a browser) with a code, a QR, or a password-protected link.**
+**3. Pairing is one step: the IP and the code are the whole thing.**
+
+The 6-digit code `PCAuto.exe` prints is an **admin** credential. Type the IP and
+that code in the app (or the browser console) and everything is already
+available — screen, mouse and keyboard, camera, mic, files, gamepad, power,
+updates and the AI. There is no second "link" step. The app even links by itself
+as soon as both fields are filled in, and remembers them for next time.
+
+Share codes below are only for handing access to *another* phone or a browser.
 
 ```
 PCAuto> ai link              # open link, no password
@@ -221,8 +234,9 @@ Both apps update themselves; nobody has to re-download by hand.
 ```
 
 Open the console URL in any browser on the same network, or install `PC-Auto.apk`
-on your phone, enter `192.168.1.20:8765` and the 6-digit code, then press
-**Connect**. You now see the desktop live and can talk to it.
+on your phone, enter `192.168.1.20:8765` and the 6-digit code. The app links on
+its own the moment the code is complete — no button, no second step. You now see
+the desktop live, have admin control over every feature, and can talk to it.
 
 To use a vision model (free-form requests, screen understanding), set a key
 before starting — any OpenAI-compatible endpoint works:

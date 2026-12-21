@@ -11,7 +11,7 @@ browser console implement the same contract.
 | GET | `/` | no | browser console |
 | GET | `/api/health` | no | liveness probe |
 | GET | `/api/info` | no | pairing code, LAN addresses, stats |
-| POST | `/api/pair` | code | `{code, client}` → `{token}` |
+| POST | `/api/pair` | code | `{code, client}` → `{token, scope:"admin", admin:true, caps[], ai{linked,control}}` |
 | POST | `/api/upload` | token | multipart file → `{upload_id, kind, name, size}` |
 | POST | `/api/command` | token | `{text, mode}` or `{upload_id, kind, text}` |
 | POST | `/api/control` | token | `{action: start\|pause\|stop\|takeover\|approve\|deny}` |
@@ -45,7 +45,9 @@ Auth is `Authorization: Bearer <token>` or `?token=<token>` for WebSockets.
 
 ## AI tokens
 
-`/api/pair` issues a token with scope `remote`, which can do everything.
+`/api/pair` issues a token with scope `admin` (alias `remote`), which satisfies
+every scope check and can do everything. `GET /api/ai` echoes `scope`, `admin`,
+`can_control` and `needs_link: false` so a client knows it needs no link code.
 `/api/ai/redeem` issues scope `ai`, and the link record decides whether that
 token may act on the PC (`control`) or only chat (`chat`). The server strips
 `control: true` from a `chat` token before calling the model, so the phone

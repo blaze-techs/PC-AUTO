@@ -19,6 +19,14 @@ from pcauto.protocol import E_FRAME_META, encode_frame, msg
 
 log = logging.getLogger(__name__)
 
+# `admin` is what /api/pair hands out (the code printed by PCAuto.exe); `remote`
+# is the historical name for the same thing. An `ai` link token is not admin.
+ADMIN_SCOPES = ("admin", "remote")
+
+
+def is_admin(scope: str) -> bool:
+    return scope in ADMIN_SCOPES
+
 
 class PairingError(Exception):
     pass
@@ -62,8 +70,9 @@ class Hub:
         if not hmac.compare_digest(str(code).strip(), str(self.pairing_code)):
             raise PairingError("wrong pairing code")
         token = secrets.token_urlsafe(32)
-        self.tokens[token] = {"client": client, "created": now, "scope": "remote",
-                              "device": self.config.device_name}
+        # A pairing code from PCAuto.exe grants full admin: no second link step.
+        self.tokens[token] = {"client": client, "created": now, "scope": "admin",
+                              "admin": True, "device": self.config.device_name}
         self.config.save_tokens(self.tokens)
         log.info("paired new client: %s", client)
         return token
@@ -72,6 +81,7 @@ class Hub:
         """Register an AI link token so it works like any other credential."""
         value = token or secrets.token_urlsafe(32)
         self.tokens[value] = {"client": client, "created": time.time(), "scope": scope,
+                              "admin": scope in ADMIN_SCOPES,
                               "device": self.config.device_name}
         self.config.save_tokens(self.tokens)
         return value
@@ -90,8 +100,9 @@ class Hub:
             if hmac.compare_digest(token, known):
                 if scope is None:
                     return True
-                granted = str((record or {}).get("scope") or "remote")
-                return scope in {granted, "remote"}
+                granted = str((record or {}).get("scope") or "admin")
+                # An admin token satisfies every scope; a link token only its own.
+                return granted in ADMIN_SCOPES or scope == granted
         return False
 
     def scope_of(self, token: str | None) -> str:
@@ -99,7 +110,7 @@ class Hub:
             return ""
         for known, record in self.tokens.items():
             if hmac.compare_digest(token, known):
-                return str((record or {}).get("scope") or "remote")
+                return str((record or {}).get("scope") or "admin")
         return ""
 
     def rotate_code(self) -> str:

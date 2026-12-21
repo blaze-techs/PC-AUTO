@@ -58,9 +58,16 @@ from pcauto.protocol import (C_ANNOTATE, C_AUDIO, C_CAMERA, C_CONTROL, C_PING, C
                              C_TAP, C_UPLOAD, C_VOICE_TEXT, E_ERROR, E_LOG, E_PONG, E_STATE,
                              E_UPDATE, encode_frame, msg)
 from pcauto.server.console import CONSOLE_HTML
+from pcauto.server import hub as hub_mod
 from pcauto.server.hub import Hub, PairingError
 
 log = logging.getLogger(__name__)
+
+# What a phone gets from /api/pair. One code, every feature, no second link.
+ADMIN_CAPS = (
+    "screen", "input", "files", "camera", "mic", "power", "gamepad",
+    "ai", "ai_control", "plugins", "update", "remote", "devices",
+)
 
 
 class Runtime:
@@ -227,7 +234,9 @@ def create_app(runtime: Runtime) -> FastAPI:
             token = hub.pair(code, client)
         except PairingError as exc:
             raise HTTPException(403, str(exc)) from exc
-        return {"token": token, "device": config.device_name, "ws": "/ws/remote"}
+        return {"token": token, "device": config.device_name, "ws": "/ws/remote",
+                "scope": "admin", "admin": True, "caps": list(ADMIN_CAPS),
+                "ai": {"linked": True, "control": bool(runtime.ai.allow_control)}}
 
     @app.get("/api/state")
     async def state(_token: str = Depends(require_token)) -> dict:
@@ -344,7 +353,9 @@ def create_app(runtime: Runtime) -> FastAPI:
                                  headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
     # --------------------------------------------------------------------- AI
-    def _ai_status() -> dict:
+    def _ai_status(token: str = "") -> dict:
+        scope = hub.scope_of(token) if token else "admin"
+        admin = hub_mod.is_admin(scope)
         return {
             "config": runtime.ai.public(),
             "providers": [{"name": name, "label": preset["label"],
@@ -355,14 +366,19 @@ def create_app(runtime: Runtime) -> FastAPI:
             "sessions": len(runtime.ai_sessions),
             "enabled": runtime.ai.enabled,
             "allow_shell": bool(config.allow_shell),
+            # A paired phone needs no link code: the pairing token is admin.
+            "scope": scope,
+            "admin": admin,
+            "can_control": bool(admin and runtime.ai.allow_control),
+            "needs_link": False,
         }
 
     @app.get("/api/ai")
-    async def ai_status(_token: str = Depends(require_token)) -> dict:
-        return _ai_status()
+    async def ai_status(token: str = Depends(require_token)) -> dict:
+        return _ai_status(token)
 
     @app.post("/api/ai/config")
-    async def ai_config(payload: dict, _token: str = Depends(require_token)) -> dict:
+    async def ai_config(payload: dict, token: str = Depends(require_token)) -> dict:
         """Set the provider, model, key or the control switch. The key is write-only."""
         try:
             runtime.ai.update(payload)
@@ -372,7 +388,7 @@ def create_app(runtime: Runtime) -> FastAPI:
         runtime.ai_sessions.clear()
         hub.emit(msg(E_LOG, level="info",
                      text=f"AI configured: {runtime.ai.provider} / {runtime.ai.model or 'default'}"))
-        return _ai_status()
+        return _ai_status(token)
 
     @app.post("/api/ai/test")
     async def ai_test(_token: str = Depends(require_token)) -> dict:

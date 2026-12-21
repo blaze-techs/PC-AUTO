@@ -100,9 +100,10 @@ python -m pcauto.cli doctor            # environment report
   `command` needs `--allow-shell`).
 * `pcauto/core/links.py` — `LinkStore`: 6-char codes, PBKDF2 password hashes,
   scope (`control`/`chat`), expiry, revoke. `/ai/link` is the password page.
-* Hub tokens carry a `scope`; `hub.auth(token, scope)` treats `remote` as a
-  superset. A `chat`-scoped link token is stripped of `control` server-side
-  before the model runs (`_link_allows_control`).
+* Hub tokens carry a `scope`. `/api/pair` issues `admin`; `admin` and the
+  historical `remote` satisfy **every** scope check (`hub.auth`), while an `ai`
+  link token only matches its own scope. A `chat`-scoped link token is stripped
+  of `control` server-side before the model runs (`_link_allows_control`).
 * APK crash causes (all fixed): frames decoded on the WS reader thread; UI
   touched from background threads; NPE on close killed the reader; `onOpen`
   never called. Frames are now coalesced (`pendingFrame`) and decoded on
@@ -112,6 +113,22 @@ python -m pcauto.cli doctor            # environment report
   (`_frame_pending`/`frames_dropped`) so a slow client cannot grow PC memory.
 * `scripts/build_apk.sh` no longer hardcodes `--version-code/--version-name`;
   the manifest is the single source (it silently overrode it before).
+
+## 1.2.1 additions (one code = admin, auto-link)
+
+* `/api/pair` now returns `scope: "admin"`, `admin: true`, the capability list
+  (`ADMIN_CAPS` in `pcauto/server/app.py`) and `ai: {linked, control}`.
+  `GET /api/ai` echoes `scope`, `admin`, `can_control`, `needs_link: false`.
+* `MainActivity.aiToken()` prefers the pairing token and only falls back to a
+  link token, so a narrow link token can never downgrade a paired phone.
+* Auto-link: `TextWatcher`s on the address/code fields call `scheduleAutoLink()`
+  (700 ms debounce) and `connect(true)` fires by itself once the code has 6
+  characters. The code is stored in prefs so a revoked token re-pairs on launch.
+* `AIConfig.set_provider` keeps the existing `base_url`/`model` when the preset
+  defines none (`custom`, `ollama`). It used to wipe them, which made
+  `ai key custom <key>` look like "no provider configured".
+* Tests: `tests/test_admin_access.py` (pair caps, admin superset, chat-scope
+  link cannot control, admin can), `tests/test_console_ai.py`.
 
 ## Testing the app without a device
 

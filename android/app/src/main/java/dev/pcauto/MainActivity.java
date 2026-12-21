@@ -18,9 +18,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -121,6 +123,10 @@ public class MainActivity extends Activity {
     private EditText aiInput;
     private final List<SpannableStringBuilder> aiLines = new ArrayList<>();
     private String aiToken = "";
+    private boolean isAdmin = true;
+    private boolean autoLinking;
+    private boolean linking;
+    private boolean relinked;
     private boolean aiControl = true;
     private String aiModel = "";
     private String pendingDeepLinkCode = "";
@@ -152,10 +158,15 @@ public class MainActivity extends Activity {
         if (!host.isEmpty()) {
             hostInput.setText(host);
         }
+        isAdmin = prefs.getBoolean("admin", true);
         handleDeepLink(getIntent());
         if (!token.isEmpty()) {
             log("paired earlier, connecting…", MUTED);
             connect(false);
+        } else if (!host.isEmpty() && !prefs.getString("code", "").isEmpty()) {
+            codeInput.setText(prefs.getString("code", ""));
+            log("linking with the saved code…", MUTED);
+            connect(true);
         }
     }
 
@@ -408,6 +419,23 @@ public class MainActivity extends Activity {
         fields.addView(codeInput, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 0.6f));
         header.addView(fields);
+
+        TextWatcher autoLink = new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                scheduleAutoLink();
+            }
+        };
+        hostInput.addTextChangedListener(autoLink);
+        codeInput.addTextChangedListener(autoLink);
         return header;
     }
 
@@ -524,6 +552,36 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------------ connect
+    /** Entering the IP and the code from PCAuto.exe is the whole pairing step. */
+    private void scheduleAutoLink() {
+        if (ws.isOpen() || autoLinking || linking || !token.isEmpty()) {
+            return;
+        }
+        final String address = hostInput.getText().toString().trim();
+        final String code = codeInput.getText().toString().trim();
+        if (address.isEmpty() || code.length() < 6) {
+            return;
+        }
+        autoLinking = true;
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                autoLinking = false;
+                String now = hostInput.getText().toString().trim();
+                String digits = codeInput.getText().toString().trim();
+                if (ws.isOpen() || now.isEmpty() || digits.length() < 6) {
+                    return;
+                }
+                if (now.equals(address) && digits.equals(code)) {
+                    log("linking to " + now + " automatically…", MUTED);
+                    connect(true);
+                } else {
+                    scheduleAutoLink();
+                }
+            }
+        }, 700);
+    }
+
     private void connect(boolean requireCode) {
         String raw = hostInput.getText().toString().trim();
         if (raw.isEmpty()) {
@@ -542,24 +600,41 @@ public class MainActivity extends Activity {
         }
         prefs.edit().putString("host", host + ":" + port).apply();
         final String code = codeInput.getText().toString().trim();
+        if (!code.isEmpty()) {
+            prefs.edit().putString("code", code).apply();
+        }
 
         if (token.isEmpty() || (requireCode && !code.isEmpty())) {
             if (code.isEmpty()) {
                 toast("enter the 6-digit pairing code");
                 return;
             }
+            if (linking) {
+                return;
+            }
+            linking = true;
             setStatus("pairing…", WARN);
             new Thread(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        JSONObject response = Api.pair("http://" + host + ":" + port, code, "android");
+                        final JSONObject response = Api.pair("http://" + host + ":" + port, code,
+                                "android");
                         token = response.getString("token");
-                        prefs.edit().putString("token", token).apply();
+                        isAdmin = response.optBoolean("admin", true);
+                        final int caps = response.optJSONArray("caps") == null
+                                ? 0 : response.optJSONArray("caps").length();
+                        prefs.edit().putString("token", token)
+                                .putBoolean("admin", isAdmin).apply();
                         ui.post(new Runnable() {
                             @Override
                             public void run() {
+                                linking = false;
                                 codeInput.setText("");
+                                setStatus(isAdmin ? "admin" : "connected", OK);
+                                log("linked to " + host + ":" + port + " - "
+                                        + (isAdmin ? "admin access to " + caps + " features"
+                                                   : "limited access"), OK);
                                 openSocket();
                             }
                         });
@@ -567,6 +642,7 @@ public class MainActivity extends Activity {
                         ui.post(new Runnable() {
                             @Override
                             public void run() {
+                                linking = false;
                                 setStatus("pairing failed", ERROR);
                                 log("pairing failed: " + e.getMessage(), ERROR);
                             }
@@ -581,6 +657,7 @@ public class MainActivity extends Activity {
 
     private void openSocket() {
         setStatus("connecting…", WARN);
+        final boolean[] openedOnce = {false};
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -589,10 +666,12 @@ public class MainActivity extends Activity {
                             new WsClient.Listener() {
                                 @Override
                                 public void onOpen() {
+                                    openedOnce[0] = true;
+                                    relinked = false;
                                     ui.post(new Runnable() {
                                         @Override
                                         public void run() {
-                                            setStatus("connected", OK);
+                                            setStatus(isAdmin ? "connected (admin)" : "connected", OK);
                                             connectButton.setText("Disconnect");
                                             checkUpdate(false);
                                             aiStatus();
@@ -625,6 +704,17 @@ public class MainActivity extends Activity {
                                             mic.stop();
                                             micButton.setText("Mic");
                                             log("socket closed: " + reason, ERROR);
+                                            // Rejected before it ever opened: the token was
+                                            // revoked on the PC. Pair again with the saved code.
+                                            if (!openedOnce[0] && !relinked
+                                                    && !prefs.getString("code", "").isEmpty()) {
+                                                relinked = true;
+                                                token = "";
+                                                prefs.edit().remove("token").apply();
+                                                log("token no longer valid - pairing again…", WARN);
+                                                codeInput.setText(prefs.getString("code", ""));
+                                                connect(true);
+                                            }
                                         }
                                     });
                                 }
@@ -1755,7 +1845,7 @@ public class MainActivity extends Activity {
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setBackgroundColor(SURFACE);
         actions.setPadding(dp(6), 0, dp(6), dp(6));
-        actions.addView(button("Link", OK, new View.OnClickListener() {
+        actions.addView(button("Share", OK, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 aiLinkDialog("");
@@ -1796,13 +1886,15 @@ public class MainActivity extends Activity {
         }), weight());
         panel.addView(actions);
 
-        aiLog("Link with a code from the PC (ai link), or just chat once the PC has an AI key.",
-                MUTED);
+        aiLog("Paired = admin: screen, input, camera, power, files, gamepad and the AI all"
+                + " work with the IP + code, no second link.", MUTED);
+        aiLog("Share makes a link code for another phone or a browser (optional).", MUTED);
         return panel;
     }
 
+    /** The pairing token is admin, so it is always preferred over a link token. */
     private String aiToken() {
-        return aiToken.isEmpty() ? token : aiToken;
+        return token.isEmpty() ? aiToken : token;
     }
 
     private void aiLog(final String text, final int colour) {
@@ -1840,7 +1932,7 @@ public class MainActivity extends Activity {
         }
         aiState.setText((aiModel.isEmpty() ? "AI" : aiModel)
                 + (aiControl ? "  -  can act" : "  -  chat only")
-                + (aiToken.isEmpty() ? "" : "  -  linked"));
+                + (isAdmin ? "  -  ADMIN" : "  -  not paired"));
     }
 
     private void aiStatus() {
@@ -1864,10 +1956,15 @@ public class MainActivity extends Activity {
                             String provider = config.optString("label",
                                     config.optString("provider"));
                             boolean ready = config.optBoolean("enabled", false);
+                            isAdmin = info.optBoolean("admin", true);
                             aiState.setText((ready ? "" : "no key yet  -  ") + provider
                                     + "  -  " + aiModel
                                     + (aiControl ? "  -  can act" : "  -  chat only")
-                                    + (aiToken.isEmpty() ? "" : "  -  linked"));
+                                    + (isAdmin ? "  -  ADMIN" : "  -  not paired"));
+                            if (isAdmin && !ready) {
+                                aiLog("Full admin access - no second link needed. The PC just has"
+                                        + " no AI key yet (ai key openai sk-...).", WARN);
+                            }
                             if (!ready) {
                                 aiLog("The PC has no AI key yet. On the PC run: ai key openai sk-..."
                                         + " (or switch to Ollama, which needs no key).", WARN);
