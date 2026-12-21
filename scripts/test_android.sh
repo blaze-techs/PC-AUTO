@@ -13,8 +13,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 JAVAC="${JAVA_HOME:+$JAVA_HOME/bin/}javac"
 JAVA="${JAVA_HOME:+$JAVA_HOME/bin/}java"
-TOOLS="$ROOT/build/tools"
-JSON_JAR="${PCAUTO_JSON_JAR:-$TOOLS/json-20240303.jar}"
+# org.json (public domain) is vendored so CI never waits on Maven Central:
+# a shared runner IP gets HTTP 429 often enough to matter.
+JSON_JAR="${PCAUTO_JSON_JAR:-$ROOT/tests/android/lib/json-20240303.jar}"
 JSON_URL="https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar"
 OUT="$(mktemp -d)"
 LOG="$(mktemp -d)"
@@ -39,9 +40,14 @@ PY
 }
 
 if [[ ! -f "$JSON_JAR" ]]; then
-  echo "==> fetching org.json"
-  mkdir -p "$TOOLS"
-  curl -fsSL -o "$JSON_JAR" "$JSON_URL"
+  echo "==> fetching org.json (vendored copy is missing)"
+  mkdir -p "$(dirname "$JSON_JAR")"
+  for attempt in 1 2 3; do
+    curl -fsSL -o "$JSON_JAR" "$JSON_URL" && break
+    echo "   attempt $attempt failed, retrying"
+    sleep $((attempt * 5))
+  done
+  [[ -s "$JSON_JAR" ]] || { echo "could not fetch $JSON_URL"; exit 1; }
 fi
 
 echo "==> compiling the app's client code"
