@@ -130,6 +130,17 @@ python -m pcauto.cli doctor            # environment report
 * Tests: `tests/test_admin_access.py` (pair caps, admin superset, chat-scope
   link cannot control, admin can), `tests/test_console_ai.py`.
 
+## Things that must not regress
+
+* The APK signing key is `android/keystore/pcauto-debug.keystore`, committed on
+  purpose (alias `androiddebugkey`, password `android`). `build_apk.sh` fails if
+  the certificate digest is not `939464fa…5618`; a new key means updates cannot
+  install over older builds. Do not "clean up" this file.
+* Do not bring back `android-actions/setup-android` — it installs the retired
+  `tools` package and fails the `android-apk` job.
+* `scripts/make_release.py` must stay self-consistent: `manifest.json` hashes
+  are computed from the artifacts in the same directory.
+
 ## Testing the app without a device
 
 No `/dev/kvm`, so the APK cannot run in an emulator. `scripts/test_android.sh`
