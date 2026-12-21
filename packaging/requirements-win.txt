@@ -1,0 +1,14 @@
+# Windows build dependencies.
+# pydantic stays on v1: v2's Rust core needs bcryptprimitives.dll, which the
+# Wine 5 image used by scripts/build_exe.sh does not provide. The code supports
+# both major versions.
+fastapi>=0.99,<0.116
+pydantic>=1.10,<2
+starlette>=0.27,<0.47
+uvicorn>=0.23,<0.35
+websockets>=11,<15
+python-multipart>=0.0.6
+mss>=9.0
+pillow>=10.0
+numpy>=1.24
+pyinstaller>=6.3

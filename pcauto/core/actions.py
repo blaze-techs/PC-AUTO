@@ -1,0 +1,316 @@
+"""Action schema for PC Auto.
+
+An *action* is the only thing the agent is allowed to do to a computer.  Every
+model reply, script line and remote command is normalised into this type so the
+executor, the safety guard and the audit log all speak one language.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+# action type -> allowed parameters
+SCHEMA: dict[str, set[str]] = {
+    "move": {"x", "y", "duration"},
+    "click": {"x", "y", "button", "clicks", "interval", "duration"},
+    "drag": {"x", "y", "to_x", "to_y", "button", "duration"},
+    "scroll": {"x", "y", "dx", "dy"},
+    "type": {"text", "interval"},
+    "key": {"keys"},
+    "wait": {"seconds"},
+    "open": {"target"},
+    "shell": {"command", "cwd", "timeout"},
+    "annotate": {"shape"},
+    "speak": {"text"},
+    "ask": {"text"},
+    "screenshot": set(),
+    "finish": {"summary"},
+}
+
+# model/script spelling -> canonical type
+ALIASES = {
+    "left_click": "click",
+    "mouse_click": "click",
+    "double_click": "click",
+    "right_click": "click",
+    "middle_click": "click",
+    "move_mouse": "move",
+    "mouse_move": "move",
+    "type_text": "type",
+    "write": "type",
+    "keypress": "key",
+    "press": "key",
+    "hotkey": "key",
+    "key_combo": "key",
+    "delay": "wait",
+    "sleep": "wait",
+    "launch": "open",
+    "run": "open",
+    "exec": "shell",
+    "bash": "shell",
+    "draw": "annotate",
+    "say": "speak",
+    "done": "finish",
+    "complete": "finish",
+    "stop": "finish",
+}
+
+_NUMERIC = {"x", "y", "to_x", "to_y", "dx", "dy", "clicks", "seconds", "duration", "interval", "timeout"}
+
+
+@dataclass
+class Action:
+    type: str
+    params: dict[str, Any] = field(default_factory=dict)
+
+    # ------------------------------------------------------------------ build
+    @classmethod
+    def make(cls, type_: str, **params: Any) -> "Action":
+        return cls.from_dict({"type": type_, **params})
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | str) -> "Action":
+        if isinstance(raw, str):
+            return parse_line(raw)
+        if not isinstance(raw, dict):
+            raise ValueError(f"action must be an object, got {type(raw).__name__}")
+
+        data = dict(raw)
+        type_ = str(data.pop("type", data.pop("action", data.pop("name", "")))).strip().lower()
+        if not type_:
+            raise ValueError("action is missing a type")
+        type_ = ALIASES.get(type_, type_)
+
+        # aliases can imply parameters, e.g. {"type": "double_click"}
+        original = str(raw.get("type", raw.get("action", ""))).lower()
+        if original == "double_click":
+            data.setdefault("clicks", 2)
+        elif original == "right_click":
+            data.setdefault("button", "right")
+        elif original == "middle_click":
+            data.setdefault("button", "middle")
+
+        if type_ not in SCHEMA:
+            raise ValueError(f"unknown action type: {type_!r}")
+
+        allowed = SCHEMA[type_]
+        params = {k: v for k, v in data.items() if k in allowed}
+        ignored = set(data) - allowed
+        if ignored:
+            params.setdefault("_ignored", sorted(ignored))
+
+        params = _coerce(params, type_)
+        action = cls(type_, params)
+        action.validate()
+        return action
+
+    # ----------------------------------------------------------------- checks
+    def validate(self) -> None:
+        p = self.params
+        if self.type in {"move", "click", "drag", "scroll"}:
+            for axis in ("x", "y"):
+                if axis in p and p[axis] is not None:
+                    if not isinstance(p[axis], (int, float)) or p[axis] < 0:
+                        raise ValueError(f"{self.type}.{axis} must be a non-negative number")
+        if self.type == "drag" and ("to_x" not in p or "to_y" not in p):
+            raise ValueError("drag requires to_x and to_y")
+        if self.type in {"type", "speak", "ask"} and not str(p.get("text", "")).strip():
+            raise ValueError(f"{self.type} requires non-empty text")
+        if self.type == "key" and not str(p.get("keys", "")).strip():
+            raise ValueError("key requires a combo such as 'ctrl+s'")
+        if self.type == "open" and not str(p.get("target", "")).strip():
+            raise ValueError("open requires a target")
+        if self.type == "shell" and not str(p.get("command", "")).strip():
+            raise ValueError("shell requires a command")
+        if self.type == "wait" and float(p.get("seconds", 0)) <= 0:
+            raise ValueError("wait requires a positive number of seconds")
+        if self.type == "click":
+            button = p.get("button", "left")
+            if button not in {"left", "right", "middle"}:
+                raise ValueError(f"unsupported mouse button: {button}")
+
+    # ------------------------------------------------------------- accessors
+    @property
+    def point(self) -> tuple[float, float] | None:
+        if "x" in self.params and "y" in self.params:
+            return float(self.params["x"]), float(self.params["y"])
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": self.type, **{k: v for k, v in self.params.items() if k != "_ignored"}}
+
+    def describe(self) -> str:
+        p, t = self.params, self.type
+        if t == "click":
+            return f"click {p.get('button', 'left')} at ({p.get('x')}, {p.get('y')})"
+        if t == "move":
+            return f"move cursor to ({p.get('x')}, {p.get('y')})"
+        if t == "drag":
+            return f"drag ({p.get('x')}, {p.get('y')}) -> ({p.get('to_x')}, {p.get('to_y')})"
+        if t == "scroll":
+            return f"scroll by ({p.get('dx', 0)}, {p.get('dy', 0)})"
+        if t == "type":
+            text = str(p.get("text", ""))
+            return f"type {text[:60]!r}" + ("..." if len(text) > 60 else "")
+        if t == "key":
+            return f"press {p.get('keys')}"
+        if t == "wait":
+            return f"wait {p.get('seconds')}s"
+        if t == "open":
+            return f"open {p.get('target')}"
+        if t == "shell":
+            return f"run {p.get('command')}"
+        if t == "annotate":
+            return f"annotate {p.get('shape', {}).get('kind', 'shape')}"
+        if t == "speak":
+            return f"say {str(p.get('text', ''))[:60]!r}"
+        if t == "ask":
+            return f"ask {str(p.get('text', ''))[:60]!r}"
+        if t == "screenshot":
+            return "capture screenshot"
+        if t == "finish":
+            return f"finish: {p.get('summary', '')}"
+        return t
+
+    def __str__(self) -> str:  # pragma: no cover - debug helper
+        return self.describe()
+
+
+def _coerce(params: dict[str, Any], type_: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in params.items():
+        if key == "_ignored":
+            out[key] = value
+            continue
+        if key in _NUMERIC and value is not None:
+            try:
+                out[key] = float(value) if key in {"seconds", "duration", "interval"} else int(float(value))
+            except (TypeError, ValueError):
+                out[key] = value
+            continue
+        out[key] = value
+    if type_ == "click":
+        out.setdefault("button", "left")
+        out.setdefault("clicks", 1)
+    if type_ == "type":
+        out.setdefault("interval", 0.02)
+    if type_ == "scroll" and "dy" not in out and "dx" not in out:
+        out["dy"] = -3
+    if type_ == "finish":
+        out.setdefault("summary", "task complete")
+    return out
+
+
+# --------------------------------------------------------------------- parsing
+def split_keys(combo: str) -> list[str]:
+    """'ctrl+shift+s' -> ['ctrl', 'shift', 's']"""
+    parts = [p.strip().lower() for p in re.split(r"[+\-\s]+", combo) if p.strip()]
+    return parts or [combo.strip().lower()]
+
+
+def parse_line(line: str) -> Action:
+    """Parse one line of the ``.pcascript`` text DSL.
+
+    Examples::
+
+        click 120 480
+        doubleclick 300 200
+        rightclick 40 40
+        move 10 10
+        type "hello world"
+        key ctrl+s
+        wait 1.5
+        open notepad
+        shell echo hi
+        speak "done"
+        finish
+    """
+    text = line.strip()
+    if not text or text.startswith("#") or text.startswith("//"):
+        raise ValueError("empty or comment line")
+
+    cmd, _, rest = text.partition(" ")
+    cmd = cmd.lower().strip(":")
+    rest = rest.strip()
+
+    if cmd in {"click", "doubleclick", "double_click", "rightclick", "right_click", "middleclick"}:
+        nums = [int(float(n)) for n in re.findall(r"-?\d+(?:\.\d+)?", rest)][:2]
+        if len(nums) != 2:
+            raise ValueError(f"{cmd} needs x y")
+        params: dict[str, Any] = {"x": nums[0], "y": nums[1]}
+        if cmd.startswith("double"):
+            params["clicks"] = 2
+        if cmd.startswith("right"):
+            params["button"] = "right"
+        if cmd.startswith("middle"):
+            params["button"] = "middle"
+        return Action.from_dict({"type": "click", **params})
+    if cmd in {"move", "moveto"}:
+        nums = [int(float(n)) for n in re.findall(r"-?\d+(?:\.\d+)?", rest)][:2]
+        if len(nums) != 2:
+            raise ValueError("move needs x y")
+        return Action.from_dict({"type": "move", "x": nums[0], "y": nums[1]})
+    if cmd == "drag":
+        nums = [int(float(n)) for n in re.findall(r"-?\d+(?:\.\d+)?", rest)][:4]
+        if len(nums) != 4:
+            raise ValueError("drag needs x y to_x to_y")
+        return Action.from_dict({"type": "drag", "x": nums[0], "y": nums[1], "to_x": nums[2], "to_y": nums[3]})
+    if cmd == "scroll":
+        nums = [int(float(n)) for n in re.findall(r"-?\d+(?:\.\d+)?", rest)][:2]
+        if len(nums) != 2:
+            raise ValueError("scroll needs dx dy")
+        return Action.from_dict({"type": "scroll", "dx": nums[0], "dy": nums[1]})
+    if cmd in {"type", "text", "say", "speak", "ask"}:
+        value = unquote(rest)
+        kind = {"say": "speak", "text": "type"}.get(cmd, cmd)
+        return Action.from_dict({"type": kind, "text": value})
+    if cmd in {"key", "press", "hotkey"}:
+        return Action.from_dict({"type": "key", "keys": unquote(rest)})
+    if cmd in {"wait", "sleep", "delay"}:
+        return Action.from_dict({"type": "wait", "seconds": float(rest or 1)})
+    if cmd in {"open", "launch", "run"}:
+        return Action.from_dict({"type": "open", "target": unquote(rest)})
+    if cmd in {"shell", "exec", "sh"}:
+        return Action.from_dict({"type": "shell", "command": rest})
+    if cmd == "annotate":
+        shape = json.loads(rest) if rest.startswith("{") else {"kind": rest or "circle"}
+        return Action.from_dict({"type": "annotate", "shape": shape})
+    if cmd in {"finish", "done", "stop"}:
+        return Action.from_dict({"type": "finish", "summary": unquote(rest) or "done"})
+    raise ValueError(f"unknown script command: {cmd!r}")
+
+
+def unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def parse_actions(raw: Any) -> list[Action]:
+    """Accept a model reply (dict, list, JSON string or newline script)."""
+    if raw is None:
+        return []
+    if isinstance(raw, Action):
+        return [raw]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        if text.startswith("{") or text.startswith("["):
+            return parse_actions(json.loads(text))
+        return [parse_line(line) for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if isinstance(raw, dict):
+        if "steps" in raw and isinstance(raw["steps"], list):
+            return [a for step in raw["steps"] for a in parse_actions(step)]
+        if "actions" in raw and isinstance(raw["actions"], list):
+            return [a for step in raw["actions"] for a in parse_actions(step)]
+        return [Action.from_dict(raw)]
+    if isinstance(raw, list):
+        out: list[Action] = []
+        for item in raw:
+            out.extend(parse_actions(item))
+        return out
+    raise ValueError(f"cannot parse actions from {type(raw).__name__}")

@@ -1,0 +1,50 @@
+# Android remote
+
+`PC-Auto.apk` is 29 KB, targets Android 14 (API 34) and runs on Android 7 (API 24)
+and newer. It has no third-party dependencies: no AndroidX, no OkHttp, no Gradle.
+
+## What it does
+
+| Control | Behaviour |
+|---|---|
+| address + code → **Connect** | pairs (`POST /api/pair`) then opens `/ws/remote` |
+| preview | live JPEG frames; tap to click that point on the PC |
+| **Send** | sends the typed prompt |
+| **Mic** | streams 16 kHz PCM to the PC, which transcribes it |
+| **Upload** | picks any file; scripts and videos are executed, text becomes a prompt |
+| **Snapshot** | asks the PC to annotate its own screen |
+| **Pause / Take over / STOP** | task control |
+| **Approve / Deny** | answers the approval dialog, also shown as a popup |
+| log pane | every step, warning and error, colour coded |
+
+The token is stored in `SharedPreferences`; use **Disconnect** or revoke it from
+the PC (`pcauto devices --revoke`) if the phone is lost.
+
+## Building
+
+```bash
+export ANDROID_SDK_ROOT=$HOME/toolchain/sdk   # platforms;android-34 + build-tools;34.0.0
+export JAVA_HOME=$HOME/toolchain/jdk17
+./scripts/build_apk.sh
+# -> dist/PC-Auto.apk (signed with ~/.pcauto/android-debug.keystore)
+```
+
+The script runs `aapt2 compile`, `aapt2 link`, `javac`, `d8`, `zipalign` and
+`apksigner` directly. That keeps CI simple and the build reproducible without a
+Gradle daemon or network access.
+
+### Release signing
+
+```bash
+export PCAUTO_KEYSTORE=/path/to/release.keystore
+# then edit scripts/build_apk.sh to pass --ks-pass/--key-pass for your key
+```
+
+## Notes and limits
+
+* Cleartext HTTP is allowed (`usesCleartextTraffic="true"`) for LAN use. For
+  anything beyond your home network, put the PC behind WireGuard/Tailscale.
+* No on-device speech recognition: audio is streamed, so the PC needs either
+  `faster-whisper` (`pip install faster-whisper`) or an OpenAI key.
+* The preview is JPEG over WebSocket, not WebRTC. It is ~1-3 Mbit/s at 12 fps and
+  adapts by dropping unchanged frames.

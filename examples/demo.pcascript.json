@@ -1,0 +1,15 @@
+{
+  "name": "open notepad and write a note",
+  "loop": 1,
+  "speed": 1.0,
+  "steps": [
+    {"type": "open", "target": "notepad"},
+    {"type": "wait", "seconds": 1.0},
+    {"type": "type", "text": "Hello from PC Auto!"},
+    {"type": "key", "keys": "enter"},
+    {"type": "key", "keys": "ctrl+s"},
+    {"type": "wait", "seconds": 0.8},
+    {"type": "type", "text": "pcauto-demo.txt"},
+    {"type": "key", "keys": "enter"}
+  ]
+}

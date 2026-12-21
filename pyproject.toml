@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pcauto"
+version = "1.0.0"
+description = "Control your PC with your voice, a text prompt, a video or a script - desktop app, relay server and Android remote"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "PC Auto contributors" }]
+keywords = ["computer-use", "automation", "remote-control", "agent", "screen-streaming"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Desktop Environment",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = [
+    "fastapi>=0.99",
+    "uvicorn>=0.23",
+    "websockets>=11",
+    "python-multipart>=0.0.6",
+    "mss>=9.0",
+    "pillow>=10.0",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+voice = ["faster-whisper>=1.0"]
+full = ["pynput>=1.7", "faster-whisper>=1.0"]
+dev = ["pytest>=7", "httpx>=0.24"]
+
+[project.scripts]
+pcauto = "pcauto.cli:main"
+pcauto-vcontroller = "pcauto.desktop.vcontroller:main"
+pcauto-tinytask = "pcauto.desktop.tinytask:main"
+
+[tool.setuptools]
+packages = ["pcauto", "pcauto.core", "pcauto.server", "pcauto.desktop"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

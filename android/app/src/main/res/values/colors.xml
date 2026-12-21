@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="pcauto_bg">#0B0D10</color>
+    <color name="pcauto_surface">#12151A</color>
+    <color name="pcauto_accent">#4FC3F7</color>
+</resources>

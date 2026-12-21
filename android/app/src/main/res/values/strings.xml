@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PC Auto</string>
+    <string name="pair_hint">PC address, e.g. 192.168.1.20:8765</string>
+    <string name="code_hint">Pairing code</string>
+    <string name="prompt_hint">Tell PC Auto what to do…</string>
+</resources>

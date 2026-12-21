@@ -1,0 +1,15 @@
+# PC Auto demo script - opens Notepad, writes a note and saves it.
+# Run it with:  TinyTask.exe run examples/demo.pcascript
+# Or from the phone: upload this file and press Send.
+
+open notepad
+wait 1.0
+type "Hello from PC Auto!"
+key enter
+type "This text was typed by a macro, not by a human."
+key ctrl+s
+wait 0.8
+type "pcauto-demo.txt"
+key enter
+wait 0.5
+finish "saved pcauto-demo.txt"

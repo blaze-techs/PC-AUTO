@@ -1,0 +1,28 @@
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# pcauto runtime state
+.pcauto/
+
+# windows/macos noise
+Thumbs.db
+.DS_Store
+
+# android
+android/local.properties
+android/build/
+android/app/build/
+*.keystore
+*.jks
+*.apk
+*.aab
+
+# wine build cache
+build/wine/

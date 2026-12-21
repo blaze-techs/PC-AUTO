@@ -1,0 +1,414 @@
+"""FastAPI application: REST + WebSocket endpoints for remotes.
+
+Routes
+------
+``GET  /``                    browser console
+``GET  /api/health``          liveness (no auth)
+``GET  /api/info``            pairing code + LAN addresses
+``POST /api/pair``            exchange the 6-digit code for a token
+``POST /api/upload``          upload a script / video / text prompt
+``GET  /api/state``           agent snapshot
+``POST /api/command``         one-shot prompt (automation friendly)
+``GET  /api/screenshot.jpg``  single frame
+``WS   /ws/remote``           phone / browser: frames in, commands out
+``WS   /ws/desktop``          reserved for a detached desktop agent
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+
+from pcauto import __version__
+from pcauto.config import Config
+from pcauto.core.actions import Action, parse_actions
+from pcauto.core.asr import StreamingTranscriber, Transcriber
+from pcauto.core.capture import FrameStream, ScreenCapture, encode_jpeg
+from pcauto.core.script import load as load_script
+from pcauto.core.video import video_to_plan
+from pcauto.protocol import (C_ANNOTATE, C_AUDIO, C_CONTROL, C_PING, C_PROMPT, C_TAP, C_UPLOAD,
+                             C_VOICE_TEXT, E_ERROR, E_LOG, E_PONG, E_STATE, encode_frame, msg)
+from pcauto.server.console import CONSOLE_HTML
+from pcauto.server.hub import Hub, PairingError
+
+log = logging.getLogger(__name__)
+
+
+class Runtime:
+    """Everything the app needs, assembled by :func:`pcauto.desktop.main`."""
+
+    def __init__(self, config: Config, hub: Hub, agent, executor, capture: ScreenCapture,
+                 hud=None, stream: FrameStream | None = None) -> None:
+        self.config = config
+        self.hub = hub
+        self.agent = agent
+        self.executor = executor
+        self.capture = capture
+        self.hud = hud
+        self.stream = stream
+        self.transcriber = Transcriber(
+            model_size=config.asr_model_size,
+            api_key=os.environ.get("OPENAI_API_KEY", ""),
+            base_url=(config.llm_base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"),
+        )
+        self.uploads: dict[str, dict] = {}
+
+    def submit_prompt(self, text: str, mode: str = "auto", source: str = "prompt") -> dict:
+        text = (text or "").strip()
+        if not text:
+            raise HTTPException(400, "empty prompt")
+        if mode == "script":
+            actions = parse_actions(text)
+            task = self.agent.submit(text.splitlines()[0] if text else "script", source="script", steps=actions)
+        else:
+            task = self.agent.submit(text, source=source)
+        return {"task_id": task.task_id, "goal": task.goal, "source": task.source}
+
+    def handle_upload(self, upload_id: str, kind: str | None, text: str | None) -> dict:
+        record = self.uploads.get(upload_id)
+        if not record:
+            raise HTTPException(404, "unknown upload")
+        path = Path(record["path"])
+        detected = kind or record["kind"]
+        goal = text or path.stem
+
+        if detected == "script":
+            script = load_script(path)
+            task = self.agent.submit(script.name or goal, source="script", steps=script.steps)
+            return {"task_id": task.task_id, "kind": "script", "steps": len(script.steps)}
+        if detected == "video":
+            plan = video_to_plan(str(path), goal=goal, llm=self.agent.llm)
+            task = self.agent.submit(plan.goal or goal, source="video", steps=plan.script.steps)
+            return {"task_id": task.task_id, "kind": "video", "steps": len(plan.script.steps),
+                    "engine": plan.engine}
+        content = path.read_text(encoding="utf-8", errors="replace")
+        task = self.agent.submit(content.strip() or goal, source="prompt")
+        return {"task_id": task.task_id, "kind": "text"}
+
+
+def _extract_token(authorization: str | None, token: str | None) -> str:
+    if token:
+        return token
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return ""
+
+
+def create_app(runtime: Runtime) -> FastAPI:
+    config, hub = runtime.config, runtime.hub
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        hub.attach_loop(asyncio.get_running_loop())
+        log.info("PC Auto %s listening on %s:%s", __version__, config.host, config.port)
+        yield
+        if runtime.stream:
+            runtime.stream.stop()
+
+    app = FastAPI(title="PC Auto", version=__version__, docs_url="/api/docs",
+                  redoc_url=None, lifespan=lifespan)
+
+    def require_token(authorization: str | None = Header(default=None),
+                      token: str | None = Query(default=None)) -> str:
+        candidate = _extract_token(authorization, token)
+        if not hub.auth(candidate):
+            raise HTTPException(401, "invalid or missing token")
+        return candidate
+
+    # ------------------------------------------------------------------- basics
+    @app.get("/", response_class=HTMLResponse)
+    async def console() -> str:
+        return CONSOLE_HTML
+
+    @app.get("/api/health")
+    async def health() -> dict:
+        return {"ok": True, "app": "pc-auto", "version": __version__, "state": runtime.agent.state,
+                "llm": runtime.agent.llm.enabled}
+
+    @app.get("/api/info")
+    async def info() -> dict:
+        data = hub.pair_info()
+        data["version"] = __version__
+        data["stats"] = hub.stats()
+        return data
+
+    @app.post("/api/pair")
+    async def pair(payload: dict) -> dict:
+        code = str(payload.get("code", ""))
+        client = str(payload.get("client", "remote"))[:40]
+        try:
+            token = hub.pair(code, client)
+        except PairingError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        return {"token": token, "device": config.device_name, "ws": "/ws/remote"}
+
+    @app.get("/api/state")
+    async def state(_token: str = Depends(require_token)) -> dict:
+        return {"agent": runtime.agent.snapshot(), "hub": hub.stats()}
+
+    @app.post("/api/command")
+    async def command(payload: dict, _token: str = Depends(require_token)) -> dict:
+        text = str(payload.get("text", ""))
+        mode = str(payload.get("mode", "auto"))
+        if payload.get("upload_id"):
+            return runtime.handle_upload(str(payload["upload_id"]), payload.get("kind"), text)
+        return runtime.submit_prompt(text, mode=mode)
+
+    @app.post("/api/control")
+    async def control(payload: dict, _token: str = Depends(require_token)) -> dict:
+        action = str(payload.get("action", ""))
+        return await _apply_control(action)
+
+    # ------------------------------------------------------------------ uploads
+    @app.post("/api/upload")
+    async def upload(file: UploadFile = File(...), kind: str | None = Query(default=None),
+                     _token: str = Depends(require_token)) -> dict:
+        upload_id = uuid.uuid4().hex[:12]
+        safe_name = Path(file.filename or "upload.bin").name
+        target = runtime.config.uploads / f"{upload_id}_{safe_name}"
+        size = 0
+        with target.open("wb") as handle:
+            while chunk := await file.read(1 << 20):
+                size += len(chunk)
+                if size > 512 * 1024 * 1024:
+                    handle.close()
+                    target.unlink(missing_ok=True)
+                    raise HTTPException(413, "file too large")
+                handle.write(chunk)
+        suffix = target.suffix.lower()
+        if kind is None:
+            if suffix in {".pcascript", ".json", ".txt", ".ps1", ".bat"}:
+                kind = "script"
+            elif suffix in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".gif"}:
+                kind = "video"
+            else:
+                kind = "text"
+        runtime.uploads[upload_id] = {"path": str(target), "kind": kind, "name": safe_name,
+                                      "size": size, "ts": time.time()}
+        log.info("upload %s (%s, %s bytes)", safe_name, kind, size)
+        return {"upload_id": upload_id, "kind": kind, "name": safe_name, "size": size}
+
+    @app.get("/api/screenshot.jpg")
+    async def screenshot(_token: str = Depends(require_token)) -> Response:
+        image = runtime.capture.grab()
+        jpeg, _w, _h = encode_jpeg(image, 80, 1600)
+        return Response(content=jpeg, media_type="image/jpeg")
+
+    @app.get("/api/script/{name}")
+    async def get_script(name: str, _token: str = Depends(require_token)) -> JSONResponse:
+        path = runtime.config.uploads / Path(name).name
+        if not path.exists():
+            raise HTTPException(404, "not found")
+        try:
+            script = load_script(path)
+        except Exception as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return JSONResponse(script.to_dict())
+
+    # -------------------------------------------------------------------- state
+    async def _apply_control(action: str) -> dict:
+        agent = runtime.agent
+        if action == "start":
+            agent.resume()
+            if agent.state == "idle" and agent.tasks:
+                agent.submit(agent.tasks[-1].goal, source=agent.tasks[-1].source)
+            return {"state": agent.state}
+        if action == "pause":
+            agent.pause()
+            return {"state": agent.state}
+        if action == "stop":
+            agent.stop()
+            runtime.executor.stop()
+            return {"state": agent.state}
+        if action == "takeover":
+            agent.takeover()
+            return {"state": agent.state}
+        if action in {"approve", "deny"}:
+            resolved = runtime.executor.guard.resolve_any(action == "approve")
+            if agent.state == "waiting_approval" and action == "approve":
+                agent.resume()
+            return {"state": agent.state, "resolved": resolved}
+        raise HTTPException(400, f"unknown control action {action}")
+
+    # ---------------------------------------------------------------- websocket
+    @app.websocket("/ws/remote")
+    async def ws_remote(websocket: WebSocket, token: str = Query(default="")) -> None:
+        if not hub.auth(token):
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        hub.remotes.add(websocket)
+        log.info("remote connected (%s total)", len(hub.remotes))
+        streamer = None
+        if runtime.transcriber.available:
+            streamer = StreamingTranscriber(runtime.transcriber,
+                                            on_text=lambda text: _on_voice_text(text, websocket))
+        try:
+            await websocket.send_text(json.dumps(msg(E_STATE, state=runtime.agent.state)))
+            await hub.send_meta(websocket)
+            await websocket.send_text(json.dumps(msg(E_LOG, level="info",
+                                                     text=f"PC Auto {__version__} ready")))
+            while True:
+                message = await websocket.receive()
+                if message.get("type") == "websocket.disconnect":
+                    break
+                if message.get("bytes") is not None:
+                    payload = message["bytes"]
+                    if streamer is not None:
+                        try:
+                            streamer.feed(payload)
+                        except Exception as exc:
+                            log.debug("audio feed failed: %s", exc)
+                    continue
+                raw = message.get("text")
+                if raw is None:
+                    continue
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                await _handle_remote_message(data, websocket)
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            log.warning("remote connection error: %s", exc)
+        finally:
+            hub.remotes.discard(websocket)
+            log.info("remote disconnected (%s left)", len(hub.remotes))
+
+    def _on_voice_text(text: str, websocket: WebSocket) -> None:
+        runtime.agent.say(text)
+        hub.emit(msg(E_LOG, level="user", text=f"voice: {text}"))
+
+    async def _handle_remote_message(data: dict, websocket: WebSocket) -> None:
+        kind = str(data.get("t", ""))
+        try:
+            if kind == C_PROMPT:
+                text = str(data.get("text", ""))
+                mode = str(data.get("mode", "auto"))
+                if data.get("upload_id"):
+                    result = await asyncio.to_thread(runtime.handle_upload, str(data["upload_id"]),
+                                                     data.get("kind"), text)
+                else:
+                    result = runtime.submit_prompt(text, mode=mode, source=str(data.get("source", "prompt")))
+                await websocket.send_text(json.dumps(msg(E_LOG, level="info",
+                                                         text=f"task queued: {result.get('task_id')}")))
+            elif kind == C_VOICE_TEXT:
+                runtime.agent.say(str(data.get("text", "")))
+            elif kind == C_CONTROL:
+                await _apply_control(str(data.get("action", "")))
+            elif kind == C_UPLOAD:
+                result = await asyncio.to_thread(runtime.handle_upload, str(data.get("upload_id", "")),
+                                                 data.get("kind"), data.get("text"))
+                await websocket.send_text(json.dumps(msg(E_LOG, level="info", text=f"upload queued: {result}")))
+            elif kind == C_ANNOTATE:
+                shape = data.get("shape") or {}
+                if runtime.hud:
+                    runtime.hud.annotate(shape)
+                hub.emit(msg(E_LOG, level="debug", text=f"annotation: {shape.get('kind', 'shape')}"))
+            elif kind == C_TAP:
+                x, y = int(data.get("x", 0)), int(data.get("y", 0))
+                await asyncio.to_thread(runtime.executor.execute, Action.make("click", x=x, y=y))
+                hub.emit(msg(E_LOG, level="debug", text=f"remote tap at {x},{y}"))
+            elif kind == C_PING:
+                await websocket.send_text(json.dumps(msg(E_PONG, echo=data.get("ts"))))
+            else:
+                await websocket.send_text(json.dumps(msg(E_ERROR, text=f"unknown message type {kind}")))
+        except HTTPException as exc:
+            await websocket.send_text(json.dumps(msg(E_ERROR, text=str(exc.detail))))
+        except Exception as exc:
+            log.exception("failed to handle remote message")
+            await websocket.send_text(json.dumps(msg(E_ERROR, text=str(exc))))
+
+    @app.websocket("/ws/desktop")
+    async def ws_desktop(websocket: WebSocket, token: str = Query(default="")) -> None:
+        if not hub.auth(token):
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        hub.desktops.add(websocket)
+        try:
+            while True:
+                await websocket.receive_text()
+        except Exception:
+            pass
+        finally:
+            hub.desktops.discard(websocket)
+
+    @app.get("/api/upload/{upload_id}")
+    async def upload_info(upload_id: str, _token: str = Depends(require_token)) -> dict:
+        record = runtime.uploads.get(upload_id)
+        if not record:
+            raise HTTPException(404, "unknown upload")
+        return record
+
+    return app
+
+
+def build_stream(runtime: Runtime) -> FrameStream:
+    return FrameStream(runtime.capture, on_frame=runtime.hub.publish_frame,
+                       fps=runtime.config.fps, max_width=runtime.config.max_width,
+                       quality=runtime.config.quality)
+
+
+def _quiet_proactor_noise(server: Any) -> None:
+    """Clients that close a keep-alive socket make the Proactor loop log a traceback."""
+    original = server.config.setup_event_loop
+
+    def setup() -> None:
+        original()
+        import asyncio
+
+        loop = asyncio.get_event_loop_policy().get_event_loop()
+        previous = loop.get_exception_handler()
+
+        def handler(loop_: Any, context: dict[str, Any]) -> None:
+            exc = context.get("exception")
+            if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+                return
+            if previous is not None:
+                previous(loop_, context)
+            else:
+                loop_.default_exception_handler(context)
+
+        loop.set_exception_handler(handler)
+
+    server.config.setup_event_loop = setup
+
+
+def serve(runtime: Runtime, block: bool = True) -> Any:
+    """Run uvicorn with the PC Auto app."""
+    import uvicorn
+
+    app = create_app(runtime)
+    config = uvicorn.Config(
+        app,
+        host=runtime.config.host,
+        port=runtime.config.port,
+        log_level="warning",
+        ws_ping_interval=20,
+        ws_ping_timeout=20,
+        access_log=False,
+        ssl_certfile=runtime.config.tls_cert or None,
+        ssl_keyfile=runtime.config.tls_key or None,
+    )
+    server = uvicorn.Server(config)
+    _quiet_proactor_noise(server)
+    if block:
+        server.run()
+    else:
+        import threading
+
+        thread = threading.Thread(target=server.run, name="pcauto-http", daemon=True)
+        thread.start()
+    return server
