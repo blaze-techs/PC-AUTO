@@ -363,7 +363,7 @@ public class MainActivity extends Activity {
         prefs.edit().putString("host", host + ":" + port).apply();
         final String code = codeInput.getText().toString().trim();
 
-        if (token.isEmpty() || requireCode) {
+        if (token.isEmpty() || (requireCode && !code.isEmpty())) {
             if (code.isEmpty()) {
                 toast("enter the 6-digit pairing code");
                 return;
